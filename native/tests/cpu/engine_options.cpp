@@ -11,6 +11,7 @@
 #include "models/h3/dit.h"
 #include "models/h3/options.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -2711,6 +2712,98 @@ int main(int argc, char** argv) {
             require(eng_c.preset.empty() && !eng_c.is_auto_preset && engine::preset_label(eng_c).empty() &&
                         m_c.preset.empty() && !m_c.is_auto_preset,
                     "explicit --checkpoint skips auto-preset and leaves preset empty");
+
+            const std::string ckpt_arg = "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors";
+            const std::vector<std::string_view> eq_args = {ckpt_arg};
+            const engine::Options eng_eq = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
+            const model::Options m_eq = model::parse(eng_eq);
+            require(eng_eq.is_auto_preset && engine::preset_label(eng_eq) == "default.txt (auto)" &&
+                        eng_eq.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                        eng_eq.loras.size() == 1 &&
+                        eng_eq.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                        (m_eq.pack.knots ==
+                         std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}) &&
+                        m_eq.attention.variant == plan::Variant::spark && m_eq.loras.size() == 1 && m_eq.is_auto_preset,
+                    "explicit default checkpoint keeps the default preset LoRA/knots/Spark stack");
+
+            const std::string lower_ckpt = "checkpoint=minimax-h3_singularity_ref2va_pruned_v1.3_int8.safetensors";
+            const std::vector<std::string_view> lower_args = {lower_ckpt};
+            const engine::Options eng_lower = engine::parse_with_auto_preset(lower_args, {}, true, def_preset);
+            const model::Options m_lower = model::parse(eng_lower);
+            require(eng_lower.is_auto_preset && eng_lower.loras.size() == 1 &&
+                        m_lower.attention.variant == plan::Variant::spark,
+                    "explicit default checkpoint matches the preset checkpoint case-insensitively");
+
+            for (const char* ov : {"lora=none", "steps=6", "knots=1,0", "sampler=euler", "cfg=1", "shift=2"}) {
+              const std::vector<std::string_view> o_args = {ckpt_arg, ov};
+              const engine::Options eng_o = engine::parse_with_auto_preset(o_args, {}, true, def_preset);
+              const bool has_preset_lora =
+                  std::any_of(eng_o.loras.begin(), eng_o.loras.end(), [](const lora::File& f) {
+                    return f.path.filename() == "pika_h3_flex_ref2va_v1_bf16.safetensors";
+                  });
+              require(eng_o.preset.empty() && !eng_o.is_auto_preset && !has_preset_lora,
+                      std::string("explicit ") + ov + " with the default checkpoint skips auto-preset");
+            }
+
+            {
+              const std::vector<std::string_view> add_args = {ckpt_arg, "lora=style.safetensors:1"};
+              const engine::Options eng_add = engine::parse_with_auto_preset(add_args, {}, true, def_preset);
+              require(eng_add.is_auto_preset && eng_add.loras.size() == 2 &&
+                          eng_add.loras[0].path == "pika_h3_flex_ref2va_v1_bf16.safetensors" &&
+                          eng_add.loras[1].path == "style.safetensors" && eng_add.auto_preset_lora_count == 1,
+                      "an extra LoRA with the default checkpoint keeps the preset stack and appends to it");
+            }
+
+            {
+              const std::vector<std::string_view> repeat_args = {
+                  "checkpoint=C:/models/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"};
+              const engine::Options eng_first = engine::parse_with_auto_preset(eq_args, {}, true, def_preset);
+              const engine::Options eng_next =
+                  engine::parse_with_auto_preset(repeat_args, eng_first, true, def_preset);
+              const std::size_t preset_events =
+                  std::count_if(eng_next.history.begin(), eng_next.history.end(), [](const engine::OptionEvent& ev) {
+                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+                  });
+              require(eng_next.is_auto_preset && eng_next.loras.size() == 1 && eng_next.auto_preset_lora_count == 1 &&
+                          preset_events == 1,
+                      "re-setting options on an engine that already carries the auto preset does not re-apply it");
+
+              const std::vector<std::string_view> reset_args = {"reset", ckpt_arg};
+              const engine::Options eng_reset = engine::parse_with_auto_preset(reset_args, eng_first, true, def_preset);
+              const model::Options m_reset = model::parse(eng_reset);
+              require(eng_reset.is_auto_preset && engine::preset_label(eng_reset) == "default.txt (auto)" &&
+                          eng_reset.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                          eng_reset.loras.size() == 1 && m_reset.attention.variant == plan::Variant::spark &&
+                          (m_reset.pack.knots ==
+                           std::vector<float>{1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f}),
+                      "reset + explicit default checkpoint re-applies the auto preset on an engine that had one");
+            }
+
+            {
+              const std::vector<std::string_view> opt_out_args = {ckpt_arg, "steps=25"};
+              const engine::Options eng_opt_out = engine::parse_with_auto_preset(opt_out_args, {}, true, def_preset);
+              require(!eng_opt_out.is_auto_preset && eng_opt_out.preset.empty(),
+                      "explicit default checkpoint with --steps opts out of the auto preset");
+              const engine::Options eng_follow_up =
+                  engine::parse_with_auto_preset(eq_args, eng_opt_out, true, def_preset);
+              require(!eng_follow_up.is_auto_preset && eng_follow_up.preset.empty() && eng_follow_up.loras.empty() &&
+                          eng_follow_up.steps == 25,
+                      "non-reset follow-up with the default checkpoint keeps an earlier opt-out and its --steps");
+
+              const std::vector<std::string_view> other_args = {"checkpoint=other.safetensors"};
+              const engine::Options eng_other = engine::parse_with_auto_preset(other_args, {}, true, def_preset);
+              require(!eng_other.is_auto_preset && eng_other.preset.empty(), "other checkpoint skips the auto preset");
+              const engine::Options eng_switch =
+                  engine::parse_with_auto_preset(eq_args, eng_other, true, def_preset);
+              const std::size_t auto_events =
+                  std::count_if(eng_switch.history.begin(), eng_switch.history.end(), [](const engine::OptionEvent& ev) {
+                    return ev.kind == engine::OptionEvent::Kind::auto_preset_begin;
+                  });
+              require(!eng_switch.is_auto_preset && eng_switch.preset.empty() && eng_switch.loras.empty() &&
+                          eng_switch.checkpoint == "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors" &&
+                          auto_events == 0,
+                      "non-reset follow-up switching to the default checkpoint does not half-apply the preset");
+            }
           }
 
           {

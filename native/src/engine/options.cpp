@@ -158,13 +158,15 @@ void apply_prompt_refs(Options& opts, std::string_view key, std::string_view val
 
 void apply_pair(Options& opts, std::string_view pair, RepeatState& seen);
 
-void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool is_auto) {
+void apply_preset_lines(Options& opts, std::string_view value,
+                        std::span<const std::pair<int, std::string>> lines, RepeatState& seen, bool is_auto,
+                        bool skip_checkpoint) {
   const std::filesystem::path path = resolve_preset_path(value);
-  const std::vector<std::pair<int, std::string>> lines = read_preset_lines(value);
   const auto begin_kind = is_auto ? OptionEvent::Kind::auto_preset_begin : OptionEvent::Kind::preset_begin;
   const auto end_kind = is_auto ? OptionEvent::Kind::auto_preset_end : OptionEvent::Kind::preset_end;
   opts.history.push_back({begin_kind, parse::utf8_from_path(path)});
   for (const auto& [line, p] : lines) {
+    if (skip_checkpoint && split_pair(p, true).key == "checkpoint") continue;
     try {
       apply_pair(opts, p, seen);
     } catch (const std::runtime_error& error) {
@@ -175,6 +177,10 @@ void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool
   opts.is_auto_preset = is_auto;
   opts.auto_preset_lora_count = is_auto ? opts.loras.size() : 0;
   opts.history.push_back({end_kind, {}});
+}
+
+void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool is_auto) {
+  apply_preset_lines(opts, value, read_preset_lines(value), seen, is_auto, false);
 }
 
 void apply_pair(Options& opts, std::string_view pair, RepeatState& seen) {
@@ -212,6 +218,57 @@ std::vector<std::filesystem::path> preset_search_dirs(const std::filesystem::pat
   dirs.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / "../presets");
 #endif
   return dirs;
+}
+
+bool ascii_equals_ci(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    const auto lower = [](unsigned char c) noexcept {
+      return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    if (lower(static_cast<unsigned char>(a[i])) != lower(static_cast<unsigned char>(b[i]))) return false;
+  }
+  return true;
+}
+
+bool same_checkpoint(const std::filesystem::path& a, const std::filesystem::path& b) {
+  if (a.empty() || b.empty()) return false;
+  if (a == b) return true;
+  const auto split_name = [](const std::filesystem::path& p) {
+    const std::string s = parse::utf8_from_path(p);
+    const std::size_t sep = s.find_last_of("/\\");
+    const std::string_view raw = sep == std::string::npos ? std::string_view{s} : std::string_view{s}.substr(sep + 1);
+    return std::pair{ascii_lower(raw), sep != std::string::npos || parse::has_drive_prefix(s)};
+  };
+  const auto [name_a, has_dir_a] = split_name(a);
+  const auto [name_b, has_dir_b] = split_name(b);
+  if (name_a.empty() || name_a != name_b) return false;
+  if (!has_dir_a || !has_dir_b) return true;
+  std::error_code a_ec, b_ec;
+  const std::filesystem::path ca = std::filesystem::weakly_canonical(a, a_ec);
+  const std::filesystem::path cb = std::filesystem::weakly_canonical(b, b_ec);
+  return !a_ec && !b_ec && ascii_lower(parse::utf8_from_path(ca)) == ascii_lower(parse::utf8_from_path(cb));
+}
+
+std::filesystem::path preset_checkpoint(std::span<const std::pair<int, std::string>> lines) {
+  std::filesystem::path checkpoint;
+  for (const auto& [line, p] : lines) {
+    const auto [k, v, has_eq] = split_pair(p, true);
+    if (k == "checkpoint" && has_eq) checkpoint = parse::path_from_utf8(v);
+  }
+  return checkpoint;
+}
+
+bool overrides_preset_stack(std::string_view key, std::string_view value) noexcept {
+  if (key == "steps" || key == "knots" || key == "sampler" || key == "cfg" || key == "shift") return true;
+  return key == "lora" && (ascii_equals_ci(value, "none") || ascii_equals_ci(value, "off"));
+}
+
+std::filesystem::path resolve_default_preset(const std::filesystem::path& default_preset) {
+  if (default_preset.empty()) return find_default_preset(os::executable_dir());
+  std::error_code ec;
+  return std::filesystem::is_regular_file(default_preset, ec) ? std::filesystem::weakly_canonical(default_preset, ec)
+                                                              : find_default_preset(default_preset);
 }
 
 }
@@ -551,25 +608,45 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
       scan_from = i + 1;
     }
   }
-  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
+  const bool has_existing_session = !has_reset && (!base.preset.empty() || !base.checkpoint.empty());
+  bool has_preset = false;
+  bool has_explicit_checkpoint = false;
+  bool overrides_stack = false;
+  std::filesystem::path explicit_checkpoint = has_reset ? std::filesystem::path{} : base.checkpoint;
   bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
   for (std::size_t i = scan_from; i < pairs.size(); ++i) {
     const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
-    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+    if (k == "preset") has_preset = true;
+    if (k == "checkpoint") {
+      has_explicit_checkpoint = true;
+      explicit_checkpoint = parse::path_from_utf8(v);
+    }
+    if (overrides_preset_stack(k, v)) overrides_stack = true;
     if (k == "upscaler" && has_eq) {
       const std::string low = parse::ascii_lower(v);
       has_active_upscaler = (low != "off" && low != "none" && !low.empty());
     }
   }
+  const bool has_any_checkpoint = has_explicit_checkpoint || (!has_reset && !base.checkpoint.empty());
   std::filesystem::path auto_preset;
-  if (allow_auto_preset && !has_preset_or_ckpt && !has_active_upscaler) {
-    if (!default_preset.empty()) {
-      std::error_code ec;
-      auto_preset = std::filesystem::is_regular_file(default_preset, ec)
-                        ? std::filesystem::weakly_canonical(default_preset, ec)
-                        : find_default_preset(default_preset);
-    } else {
-      auto_preset = find_default_preset(os::executable_dir());
+  std::vector<std::pair<int, std::string>> auto_preset_lines;
+  bool skip_preset_checkpoint = false;
+  if (allow_auto_preset && !has_preset && !has_existing_session && !has_active_upscaler) {
+    const std::filesystem::path preset_file = resolve_default_preset(default_preset);
+    std::error_code ec;
+    const bool preset_exists = !preset_file.empty() && std::filesystem::is_regular_file(preset_file, ec);
+    if (!has_any_checkpoint) {
+      if (preset_exists) auto_preset = preset_file;
+    } else if (preset_exists && has_explicit_checkpoint && !overrides_stack) {
+      try {
+        auto_preset_lines = read_preset_lines(parse::utf8_from_path(preset_file));
+      } catch (const std::exception&) {
+      }
+      if (same_checkpoint(explicit_checkpoint, preset_checkpoint(auto_preset_lines))) {
+        // Skip the preset checkpoint line so its schedule layout survives an explicit matching path.
+        auto_preset = preset_file;
+        skip_preset_checkpoint = true;
+      }
     }
   }
 
@@ -578,7 +655,12 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
     parsed.history.push_back({OptionEvent::Kind::call_break, {}});
   RepeatState seen;
   apply_pairs(parsed, pairs.subspan(0, scan_from), seen);
-  if (!auto_preset.empty()) apply_preset(parsed, parse::utf8_from_path(auto_preset), seen, true);
+  if (!auto_preset.empty()) {
+    if (skip_preset_checkpoint)
+      apply_preset_lines(parsed, parse::utf8_from_path(auto_preset), auto_preset_lines, seen, true, true);
+    else
+      apply_preset(parsed, parse::utf8_from_path(auto_preset), seen, true);
+  }
   apply_pairs(parsed, pairs.subspan(scan_from), seen);
   dedupe_loras(parsed.loras, parsed.auto_preset_lora_count, false);
   apply_env_defaults(parsed);
