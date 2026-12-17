@@ -43,12 +43,14 @@ inline constexpr dial::Schema k_h3_dial_schema{
 
 struct LatentUpscalerSpec {
   std::filesystem::path checkpoint;
-  enum class Mode : std::uint8_t { upscale_only, split, refine };
+  enum class Mode : std::uint8_t { upscale_only, split, refine, refvsr };
   Mode mode = Mode::upscale_only;
   int stage1_steps = 0;
   int stage2_steps = 0;
   float split_sigma = 0.f;
   float denoise = 0.f;
+  int refvsr_steps = 2;
+  bool has_explicit_steps = false;
   float scale = 2.0f;
   int width = 0, height = 0;
   bool active() const noexcept { return !checkpoint.empty(); }

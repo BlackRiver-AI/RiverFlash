@@ -271,6 +271,9 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
   if (options.latent_upscaler.active()) {
     options.latent_upscaler.checkpoint = parse::resolve_model(
         options.latent_upscaler.checkpoint, "latent_upscale_models", roots, "latent_upscaler", true, emit_log);
+    engine::check_file(options.latent_upscaler.checkpoint, "latent_upscaler");
+    const model::LatentUpscalerConfig lu_cfg = model::LatentUpscaler::probe(options.latent_upscaler.checkpoint);
+    models::h3::resolve_latent_upscaler_mode(options.latent_upscaler, lu_cfg.has_spatial_residual, emit_log);
   }
   engine::resolve_loras(options, roots, query_gpu, emit_log);
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
@@ -729,7 +732,8 @@ class H3Pipeline final : public engine::Pipeline {
     engine::Codecs::PrefetchGuard prep_guard;
     if (!s.two_stage.active) prep_guard = start_decode_prefetch();
 
-    model::Result dit_result = run_dit(s, in, stream, out);
+    model::Result dit_result;
+    if (!s.two_stage.skip_stage1_dit) dit_result = run_dit(s, in, stream, out);
     if (s.two_stage.active) {
       const bool run_stage2 =
           models::h3::run_latent_upscale_handoff(options_, model_, ensure_codecs(), dit_result, stream, s, out);
@@ -1320,7 +1324,18 @@ class H3Pipeline final : public engine::Pipeline {
 };
 
 void validate_options(const engine::Options& common) {
-  const model::Options parsed = model::parse(common, false);
+  model::Options parsed = model::parse(common, false);
+  if (parsed.latent_upscaler.active()) {
+    const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
+    const fs::path resolved = parse::resolve_model(parsed.latent_upscaler.checkpoint, "latent_upscale_models", roots,
+                                                   "latent_upscaler", false, false);
+    std::error_code ec;
+    if (!resolved.empty() && fs::is_regular_file(resolved, ec) && !ec) {
+      const Safetensors st(resolved);
+      models::h3::resolve_latent_upscaler_mode(parsed.latent_upscaler, model::LatentUpscaler::has_spatial_residual(st),
+                                               false);
+    }
+  }
   models::h3::check_latent_upscaler_guards(parsed, common);
   if (parsed.checkpoint.empty()) {
     models::h3::check_canvas_options(parsed);
