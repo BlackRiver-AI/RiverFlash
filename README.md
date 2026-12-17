@@ -819,6 +819,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"   # or
 - [CLI Recipes, Context Windows, Server API, Flags & Env Vars](docs/cli.md)
 - [Native RefMods & Storyboards Guide](docs/refmod.md)
 - [Thin ComfyUI Custom Nodes (`comfyui/`)](comfyui/README.md)
+- [Tela Workspace](https://github.com/mangfufu/tela-workspace) is a community-maintained Windows WebUI for managing references, queuing video renders, and comparing upscaled clips.
 - [Performance Profiling (`nsys`, `[tela:perf]`, `perf_lint`)](docs/PERF_ENGINEERING.md)
 - [Contributing & Building from Source](CONTRIBUTING.md)
 - [Coding Style](docs/CODING_STYLE.md)
