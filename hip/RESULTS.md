@@ -94,9 +94,9 @@ or Spark fidelity.
 | Output size | 1,901,870 bytes | 1,894,001 bytes | |
 | Output SHA-256 | `b300ec7d...` | `01e64ccd...` | |
 
-Optimized artifact:
-`/home/zardoz/riverflash-artifacts/riverflash_prod_dwd2step_ref2va_spark_4ref_832x480_311f.mp4`
-SHA-256 `01e64ccdc4655d238839a6bb88f2590b7a45a17d44d699c04e3329aece42595b`.
+Optimized artifact (kept outside the git tree, not redistributed):
+`riverflash_prod_dwd2step_ref2va_spark_4ref_832x480_311f.mp4`, SHA-256
+`01e64ccdc4655d238839a6bb88f2590b7a45a17d44d699c04e3329aece42595b`.
 
 Output integrity:
 - Video: H.264 High `yuv420p`, `832x480`, `24/1` fps, `311` decoded frames,
@@ -140,7 +140,7 @@ Production-length validation of the verified Spark + FL2VA + Ref2VA + pi-H3
 ### Command
 
 ```bash
-TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
+TELA_MODELS=/path/to/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
 /usr/bin/time -v ./hip/build/engine/rf_cli render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
@@ -148,7 +148,7 @@ TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
   --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
-  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --plato-key "$TELA_MODELS/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors" \
   --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
   --ref prod_refs/refs_pair_1.png --ref prod_refs/refs_pair_2.png \
   --ref prod_refs/refs_pair_3.png --ref prod_refs/refs_pair_4.png \
@@ -238,7 +238,7 @@ as Milestone 3, with Spark enabled for both steps (the default
 lowered explicitly and `--spark-warmup 0` selects Spark on both steps):
 
 ```bash
-TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
+TELA_MODELS=/path/to/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
 /usr/bin/time -v ./hip/build/engine/rf_cli render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
@@ -246,7 +246,7 @@ TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
   --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
-  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --plato-key "$TELA_MODELS/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors" \
   --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
   --ref ref_character.png \
   --size 832x480 --frames 73 --audio generate --seed 42 \
@@ -337,7 +337,7 @@ the DiT checkpoint type; the checkpoint is never swapped to Ref2VA.
 ### Command
 
 ```bash
-TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
+TELA_MODELS=/path/to/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
 /usr/bin/time -v ./hip/build/engine/rf_cli render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
@@ -345,7 +345,7 @@ TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
   --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
-  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --plato-key "$TELA_MODELS/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors" \
   --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
   --ref ref_character.png \
   --size 832x480 --frames 73 --audio generate --seed 42 \
@@ -410,7 +410,7 @@ Conditioning / checkpoint evidence from the render log:
 ### Command
 
 ```bash
-TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 \
+TELA_MODELS=/path/to/riverflash-models TELA_OFFLINE=1 \
 /usr/bin/time -v ./hip/build/engine/rf_cli render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
@@ -418,7 +418,7 @@ TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 \
   --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
-  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --plato-key "$TELA_MODELS/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors" \
   --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
   --size 832x480 --frames 73 --audio generate --seed 42 \
   --prompt @prompt.txt --preview off --spark off --qkv-chunk off \
@@ -509,21 +509,21 @@ decoded during the `decode` phase (`0.22 s`).
 ### Command
 
 ```bash
-TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 \
+TELA_MODELS=/path/to/riverflash-models TELA_OFFLINE=1 \
 /usr/bin/time -v ./hip/build/engine/rf_cli render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
   --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:fold \
   --sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0 --cfg 1.0 --shift 6/3 \
   --text-encoder qwen3vl_8b_int8_convrot.safetensors \
-  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --plato-key "$TELA_MODELS/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors" \
   --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
   --ref ref_character.png --size 832x480 --frames 73 --audio generate --seed 42 \
   --prompt @prompt.txt --preview off --spark off --qkv-chunk off \
   -o riverflash_ref2va_832x480_73f.mp4
 ```
 
-Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
+Inputs (external to the git tree; not redistributed):
 - `ref_character.png`: one 512x512 reference image (orange cartoon fox).
 - `prompt.txt`: six-section Ref2VA prompt with one English dialogue line:
   `<d>[English] Hello there! It is so nice to meet you today!</d>`.

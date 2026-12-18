@@ -2,6 +2,9 @@
 
 This directory is the AMD ROCm/HIP backend for RiverFlash. The upstream CUDA
 tree under `native/` is retained unmodified as the reference implementation.
+See the top-level [README](../README.md) for installation, supported hardware,
+model requirements, production benchmarks and licensing/provenance, and
+[MODELS.md](../MODELS.md) for checkpoint requirements and weight licensing.
 
 ## Verified on this machine
 
@@ -18,6 +21,9 @@ cmake -S hip -B hip/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.0/lib/llvm/bin/clang++
 cmake --build hip/build -j
 ./hip/build/rf_smoke
+./hip/build/rf_ops_smoke
+./hip/build/rf_convrot_smoke
+./hip/build/rf_core_smoke
 ./hip/build/engine/rf_flash_smoke
 ./hip/build/engine/rf_conv_smoke
 ./hip/build/engine/rf_linear_smoke
@@ -108,7 +114,7 @@ VAE, Pika Ref2VA LoRA folded with `:fold`) and produced:
 
 See [RESULTS.md](RESULTS.md) for the exact command, measurements, hashes and
 verification details. The generated MP4 (`.gitignore`d) is kept outside the git
-tree at `/home/zardoz/riverflash-artifacts/riverflash_ref2va_832x480_73f.mp4`.
+tree and is not redistributed.
 
 ## Verified end-to-end render (native gfx1151 pi-H3 1.5 DWD, no video VAE)
 
@@ -217,4 +223,4 @@ FL2VA base.
 - `--disable-dynamic-vram` and unified-memory residency are first-class design
   constraints, not CUDA defaults.
 - Model weights are read from the caller's checkpoint paths; this backend does
-  not download or relicense model files. See `../MODELS.md`.
+  not download, bundle or relicense model files. See [MODELS.md](../MODELS.md).
