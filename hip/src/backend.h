@@ -3,6 +3,7 @@
 // depend on CUDA. The upstream CUDA sources remain under native/ as reference.
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
+#include <hip/hip_bf16.h>
 
 #include <cstdint>
 
@@ -21,5 +22,18 @@ void i8_groupwise_gemm(const std::int8_t* a, const float* a_scale,
                        const std::int8_t* b, const float* b_scale,
                        float* c, int m, int n, int k, int group,
                        hipStream_t stream = nullptr);
+
+// RMSNorm: y[r,i] = x[r,i] * w[i] / sqrt(mean(x[r,:]^2) + eps).
+void rmsnorm_bf16(const hip_bfloat16* x, const hip_bfloat16* w, hip_bfloat16* y,
+                  int rows, int cols, float eps, hipStream_t stream = nullptr);
+
+// In-place rotary embedding on [rows, heads, dim] bf16 with cos/sin [rows, dim/2] f32.
+void rope_bf16(hip_bfloat16* x, const float* cos, const float* sin,
+               int rows, int heads, int dim, hipStream_t stream = nullptr);
+
+// Causal GQA scaled dot-product attention. Q [T,H,D], K/V [T,Hkv,D], O [T,H,D] bf16.
+void attention_bf16(const hip_bfloat16* q, const hip_bfloat16* k, const hip_bfloat16* v,
+                    hip_bfloat16* o, int t, int heads, int kv_heads, int dim,
+                    hipStream_t stream = nullptr);
 
 }  // namespace riverflash::hip

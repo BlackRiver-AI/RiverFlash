@@ -49,3 +49,12 @@ target_compile_options(rf_smoke PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unuse
 if(TARGET rocblas)
   target_link_libraries(rf_smoke PRIVATE rocblas)
 endif()
+
+add_executable(rf_ops_smoke
+  tests/ops_smoke.hip
+  src/norm_rope.hip
+  src/attn_bf16.hip
+)
+target_include_directories(rf_ops_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(rf_ops_smoke PRIVATE hip::device)
+target_compile_options(rf_ops_smoke PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument>)
