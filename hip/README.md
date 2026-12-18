@@ -179,7 +179,16 @@ pi-H3 1.5 2-step DWD render with Spark sparse attention enabled on both steps
   no blank/corrupt frames or black blocks (max 4 black pixels/frame = eyes);
   mean adjacent-frame pixel diff `1.66`
 
-See [RESULTS.md](RESULTS.md) for Oracle checks and details.
+A production-scale run of the same Spark + FL2VA + Ref2VA + DWD 2-step stack
+was also verified with **4 reference images**, two interacting characters
+(orange fox and lavender-grey raccoon) with alternating spoken dialogue, and
+`--frames 311` (`832x480`, 24 fps, `12.958 s`): wall `8:40.09`, DiT
+`497.06 s`, DWD head path `13.95 s`, peak VRAM `21.87 GiB`, max RSS `1.73 GB`,
+output `1,901,870 bytes`, SHA-256
+`b300ec7d44c8b20284e2fed3b3bb2b90fd123ab1e9732ee78f7107cf720ef59a`; both
+characters present throughout, native audio non-silent (RMS `0.1129`, peak
+`0.8692`), no video VAE decode. See [RESULTS.md](RESULTS.md) for Oracle checks
+and production details.
 
 ## Explicitly unsupported on gfx1151 (fail-fast)
 

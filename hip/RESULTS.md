@@ -4,6 +4,98 @@ Host: AMD Radeon 8060S Graphics (`gfx1151`), 112 GiB visible unified memory,
 ROCm core-10.0 / HIP 7.15 / clang 23 / rocWMMA 2.2.1.
 Date: 2026-12-18.
 
+## Milestone 5: production-scale multi-reference Spark render (4 refs, 311 frames, 13 s)
+
+Production-length validation of the verified Spark + FL2VA + Ref2VA + pi-H3
+1.5 DWD stack:
+- FL2VA DiT retained (no checkpoint switch), true multi-reference Ref2VA
+  conditioning with **4 reference images** (`refs=4`).
+- Four pair-composition reference sheets (`refs_pair_1..4.png`: fox left,
+  lavender-grey raccoon right, in neutral/speaking/waving variants) and a
+  six-section two-character prompt (`prompt_prod_refs_pair.txt`) with two
+  alternating English dialogue lines.
+- pi-H3 1.5 2-step DWD adapter, 2-step pi-Flow, Spark top-k 20%, native audio,
+  direct DWD pixel decode; no video VAE decoder.
+- `832x480` at 24 fps; `--frames 311` is the nearest valid temporal frame
+  count to 13 s (H3 frames satisfy `frames % 17 == 5`: `311 = 17*18 + 5`,
+  duration `12.958333 s`, latent video frames `92`, DWD output `311`).
+
+### Command
+
+```bash
+TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
+/usr/bin/time -v ./hip/build/engine/rf_cli render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
+  --lora none \
+  --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
+  --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
+  --ref prod_refs/refs_pair_1.png --ref prod_refs/refs_pair_2.png \
+  --ref prod_refs/refs_pair_3.png --ref prod_refs/refs_pair_4.png \
+  --size 832x480 --frames 311 --audio generate --seed 42 \
+  --prompt @prompt_prod_refs_pair.txt --preview off \
+  --spark on --spark-min-rows 4096 --spark-warmup 0 --qkv-chunk off \
+  -o riverflash_prod_dwd2step_ref2va_spark_4ref_832x480_311f.mp4
+```
+
+Log evidence:
+- `dwd_adapter conditioning=ref2va refs=4 dit=checkpoint
+  video_vae_encoder=used video_vae_decoder=bypass`
+- `gpu ... | int8.base.mma_int8.mma_int8`
+- `attention Spark fidelity | top-k 20 % | 0 dense steps`
+- `weights minimax_h3_fl2va_pruned_int8_convrot | 19.5 GiB resident (50/50)`
+- `dwd_head loaded SolH3DWDHead layers=8 format=int8_convrot
+  weights_mib=612.9`, `decode dwd_head: SolH3DWDHead` (no video VAE decoder)
+- `sheet_ms=1308.5` for the 4 reference sheets; `text_encoder prompt_cache=hit`
+  on prompt re-run, `sheet=miss` confirms fresh reference encode.
+
+### Measured execution
+
+| Metric | Value |
+|---|---|
+| Wall clock (`/usr/bin/time`) | `8:40.09` (520.09 s) |
+| Pipeline total | `518.83 s` |
+| DiT 2-step sampling | `497.06 s` |
+| DWD head load + decode + latent readback (`sample_ms - DiT`) | `13.95 s` (`511.007 - 497.06 s`) |
+| Encode (4 reference sheets + prompt cache hit) | `1.41 s` (`sheet_ms=1308.5`, prompt `32.5 ms`) |
+| Audio VAE decode (`decode_ms`) | `1.19 s` |
+| Peak pipeline VRAM | `21.87 GiB` (`24735 MiB`) |
+| Max resident host RSS | `1,815,848 kB` (1.73 GiB) |
+| Final output size | `1,901,870 bytes` |
+| Output SHA-256 | `b300ec7d44c8b20284e2fed3b3bb2b90fd123ab1e9732ee78f7107cf720ef59a` |
+
+### Output verification
+
+`ffprobe` / `ffmpeg` checks:
+- Video: `h264` High, `yuv420p`, `832x480`, `24/1` fps, `311` decoded frames,
+  duration `12.958333 s`, `962,295 bps`; container `1,901,870 bytes`
+  (`1,174,144 bps`).
+- Audio: `aac` LC, `32000 Hz`, stereo, `406` packets, duration `12.950 s`
+  (stream) / `12.958 s` (container), `202,126 bps`; decoded PCM 829,440
+  samples `12.96 s`, peak `0.8692`, RMS `0.11285`; `volumedetect` mean
+  `-18.9 dB`, max `-1.2 dB`; per-second RMS `0.058–0.165` across all 13
+  seconds (non-silent speech/room tone).
+- A/V sync: video `12.9583 s`, audio `12.9583 s`, container `12.958 s`.
+- Visual inspection (frames 0, 104, 208, 310 and full-motion scan): both
+  characters are present throughout on matching sides (`<Subject 1>` orange
+  fox left, `<Subject 2>` lavender-grey raccoon right); mouths and paws animate
+  in alternating speaking/waving beats (fox open mouth at frame 104, raccoon
+  open mouth at frame 208); clean flat-vector edges, consistent identities and
+  background; no blank/corrupt frames or black blocks (`max 4` black
+  pixels/frame = dark eyes); frame mean brightness `82.4–86.1`; mean adjacent
+  frame pixel diff `1.407`, max per-frame mean `6.825`.
+
+Note on reference composition: an initial 4-reference pass using separate
+single-character reference sheets generated only the first character (the
+second character appeared only as a color bleed on one arm). Replacing the
+four references with four pair-composition sheets showing both characters in
+the requested side-by-side layout, and wording the prompt around that layout,
+produced both characters interacting consistently; the engine itself required
+no production-length code fixes and no fallback.
+
 ## Milestone 4: Spark sparse attention port for gfx1151 (RDNA 3.5)
 
 Full non-chunked Spark routed attention is now native HIP on gfx1151:
@@ -362,7 +454,7 @@ Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
   max_rel `0.574`; difference vs a causal reference `1.03` proving non-causal.
 - `rf_spark_smoke`: Spark reblock factor/project, permutation bijection,
   route oracle, quantize/summarize oracle and exact sparse/dense attention
-  oracle all pass; see Milestone 4 above.
+  oracle all pass; see Milestones 4/5 above.
 - `rf_dwd_smoke`: all 7 DWD kernels match CPU; indexed window attention
   max_abs `0.00195`; see Milestone 2 above.
 - Benchmarks on gfx1151: hipBLAS INT8 GEMM ~`40 TFLOPS`; rocWMMA H3 attention
