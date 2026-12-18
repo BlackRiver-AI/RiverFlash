@@ -14,6 +14,11 @@ namespace riverflash::hip {
 void bf16_gemm(const hip_bfloat16* a, const hip_bfloat16* b, float* c,
                int m, int n, int k, hipStream_t stream = nullptr);
 
+// C[M,N] = A[M,K] * B[N,K]^T + bias[N], A row-major bf16, B row-major bf16
+// (weights stored [out, in]), C row-major bf16, bias optional.
+void bf16_gemm_nt(const hip_bfloat16* a, const hip_bfloat16* b, const hip_bfloat16* bias,
+                  hip_bfloat16* c, int m, int n, int k, hipStream_t stream = nullptr);
+
 // Groupwise INT8 GEMM with symmetric per-row/per-column group scales.
 // A: int8 [M,K] row-major,  a_scale: f32 [M, K/group]
 // B: int8 [N,K] row-major (transposed weights), b_scale: f32 [N, K/group]

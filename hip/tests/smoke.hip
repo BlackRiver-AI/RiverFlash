@@ -12,6 +12,7 @@
 
 using riverflash::hip::bf16_gemm;
 using riverflash::hip::i8_groupwise_gemm;
+using riverflash::hip::bf16_gemm_nt;
 
 static void check(hipError_t e, const char* what) {
   if (e != hipSuccess) {
@@ -63,6 +64,36 @@ int main() {
   }
   std::printf("bf16 gemm %dx%dx%d: max_abs=%.6g max_rel=%.6g\n", M, N, K, max_abs, max_rel);
   const bool bf16_ok = max_rel < 2e-2 || max_abs < 1e-2;
+
+  // Weight-layout GEMM with bias: B is stored [N,K].
+  std::vector<hip_bfloat16> hw(N * K), hbias(N), hnt(M * N), nt_ref(M * N);
+  for (auto& v : hw) v = hip_bfloat16(dist(rng));
+  for (auto& v : hbias) v = hip_bfloat16(dist(rng));
+  for (int m = 0; m < M; ++m)
+    for (int n = 0; n < N; ++n) {
+      double acc = static_cast<float>(hbias[n]);
+      for (int k = 0; k < K; ++k) acc += static_cast<double>(static_cast<float>(ha[m * K + k])) *
+                                       static_cast<double>(static_cast<float>(hw[n * K + k]));
+      nt_ref[m * N + n] = static_cast<float>(acc);
+    }
+  hip_bfloat16 *dw = nullptr, *dbias = nullptr, *dnt = nullptr;
+  check(hipMalloc(&dw, hw.size() * 2), "malloc w");
+  check(hipMalloc(&dbias, hbias.size() * 2), "malloc bias");
+  check(hipMalloc(&dnt, hnt.size() * 2), "malloc nt");
+  check(hipMemcpy(dw, hw.data(), hw.size() * 2, hipMemcpyHostToDevice), "copy w");
+  check(hipMemcpy(dbias, hbias.data(), hbias.size() * 2, hipMemcpyHostToDevice), "copy bias");
+  bf16_gemm_nt(da, dw, dbias, dnt, M, N, K);
+  check(hipDeviceSynchronize(), "bf16 gemm nt");
+  check(hipMemcpy(hnt.data(), dnt, hnt.size() * 2, hipMemcpyDeviceToHost), "copy nt");
+  double nt_abs = 0.0, nt_rel = 0.0;
+  for (std::size_t i = 0; i < hnt.size(); ++i) {
+    const double a = std::fabs(static_cast<double>(static_cast<float>(hnt[i])) - nt_ref[i]);
+    nt_abs = std::max(nt_abs, a);
+    nt_rel = std::max(nt_rel, a / std::max(1e-9, static_cast<double>(std::fabs(nt_ref[i]))));
+  }
+  std::printf("bf16 gemm_nt+bias %dx%dx%d: max_abs=%.6g max_rel=%.6g\n", M, N, K, nt_abs, nt_rel);
+  const bool nt_ok = nt_rel < 2e-2 || nt_abs < 1e-2;
+  check(hipFree(dw), "free w"); check(hipFree(dbias), "free bias"); check(hipFree(dnt), "free nt");
 
   // Groupwise INT8 reference and kernel.
   std::vector<std::int8_t> qa(M * K), qb(N * K);
@@ -132,8 +163,8 @@ int main() {
   check(hipFree(dqa), "free qa"); check(hipFree(dqb), "free qb");
   check(hipFree(dsa), "free sa"); check(hipFree(dsb), "free sb"); check(hipFree(dic), "free ic");
 
-  if (!bf16_ok || !i8_ok) {
-    std::fprintf(stderr, "SMOKE FAILED (bf16_ok=%d int8_ok=%d)\n", bf16_ok, i8_ok);
+  if (!bf16_ok || !nt_ok || !i8_ok) {
+    std::fprintf(stderr, "SMOKE FAILED (bf16_ok=%d nt_ok=%d int8_ok=%d)\n", bf16_ok, nt_ok, i8_ok);
     return 1;
   }
   std::printf("SMOKE OK\n");

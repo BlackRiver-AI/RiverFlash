@@ -32,7 +32,8 @@ SMOKE OK
 
 | Kernel | Path | Numerics |
 |---|---|---|
-| `bf16_gemm` | native gfx1151 WMMA through rocWMMA, 16x16x16 wave32 fragments | checked against a float CPU oracle |
+| `bf16_gemm` | native gfx1151 WMMA through rocWMMA, 16x16x16 wave32 fragments (A·B) | checked against a float CPU oracle |
+| `bf16_gemm_nt` | A·Wᵀ with weight layout [out,in] and optional bias, bf16 output | checked against a float CPU oracle |
 | `i8_groupwise_gemm` | INT8 per-row/per-column group scales, int32 dot accumulation | checked against an int32 + scale CPU oracle |
 | `rf_core` | hipified upstream core: HIP arena/heap/ring/pinned uploader, safetensors streaming, OS helpers | `rf_core_smoke` loads `qwen3vl-act-scales.safetensors` (200 tensors, 4.4 MB) on gfx1151 |
 | `rmsnorm_bf16` | wave32 warp-reduced RMSNorm | `rf_ops_smoke`: max_rel 0.0039 |
