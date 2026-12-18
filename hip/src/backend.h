@@ -42,6 +42,8 @@ void i8_rowwise_gemm(const std::int8_t* a, const float* a_scale,
 // one absmax scale per row. Requires cols % 256 == 0.
 void convrot_quantize_bf16(const hip_bfloat16* x, std::int8_t* codes, float* scale,
                            int rows, int cols, hipStream_t stream = nullptr);
+void convrot_quantize_bf16_stochastic(const hip_bfloat16* x, std::int8_t* codes, float* scale,
+                                      int rows, int cols, std::uint64_t seed, hipStream_t stream = nullptr);
 // Inverse of the same orthogonal 256-point 2D Walsh-Hadamard: int8 codes * per-row scale -> float.
 void convrot_dequantize_f32(const std::int8_t* codes, const float* scale, float* out,
                             int rows, int cols, hipStream_t stream = nullptr);

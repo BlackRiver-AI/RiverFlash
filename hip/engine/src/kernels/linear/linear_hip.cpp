@@ -10,6 +10,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -83,10 +84,44 @@ struct Scratch {
   }
 };
 thread_local Scratch scratch;
+thread_local Scratch scratch_aux;
 
 template <class T>
 T* scratch_for(std::size_t count, std::size_t elem) {
   return static_cast<T*>(scratch.ensure(count * elem));
+}
+
+template <class T>
+T* scratch_aux_for(std::size_t count, std::size_t elem) {
+  return static_cast<T*>(scratch_aux.ensure(count * elem));
+}
+
+thread_local Scratch scratch_i32;
+
+hipblasHandle_t int8_handle() {
+  static thread_local hipblasHandle_t h = nullptr;
+  if (!h) {
+    if (hipblasCreate(&h) != HIPBLAS_STATUS_SUCCESS)
+      throw std::runtime_error("hipblasCreate failed in linear_hip");
+    (void)hipblasSetPointerMode(h, HIPBLAS_POINTER_MODE_HOST);
+  }
+  return h;
+}
+
+__global__ void int8_dequant_epilogue_kernel(const std::int32_t* __restrict__ acc,
+                                             const float* __restrict__ a_scale,
+                                             const float* __restrict__ b_scale,
+                                             const __hip_bfloat16* __restrict__ bias,
+                                             __hip_bfloat16* __restrict__ y, int row0, int rows, int n) {
+  const std::size_t total = std::size_t(rows) * std::size_t(n);
+  for (std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+       idx += std::size_t(gridDim.x) * blockDim.x) {
+    const int r = int(idx / std::size_t(n));
+    const int c = int(idx - std::size_t(r) * std::size_t(n));
+    float v = float(acc[idx]) * a_scale[row0 + r] * b_scale[c];
+    if (bias) v += __bfloat162float(bias[c]);
+    y[std::size_t(row0 + r) * n + c] = __float2bfloat16_rn(v);
+  }
 }
 
 }  // namespace
@@ -259,9 +294,30 @@ void multiply(const Coded& x, const Weight& w, __hip_bfloat16* y, hipStream_t st
   require_convrot_cols(x.cols, "int8::multiply");
   if (x.group_size != 0 || w.group_size != 0)
     unsupported("int8 groupwise multiply (ConvRot per-row expected)");
-  riverflash::hip::i8_rowwise_gemm(static_cast<const std::int8_t*>(x.codes), x.scale,
-                                  static_cast<const std::int8_t*>(w.codes), w.scale, hb(y), x.rows, w.rows, w.cols,
-                                  stream, hb(w.bias));
+  const int m = x.rows, n = w.rows, k = x.cols;
+  constexpr std::size_t kMaxTemp = std::size_t(256) << 20;
+  int chunk = int(kMaxTemp / (std::size_t(n) * sizeof(std::int32_t)));
+  if (chunk < 1) chunk = 1;
+  if (chunk > m) chunk = m;
+  hipblasHandle_t h = int8_handle();
+  if (hipblasSetStream(h, stream) != HIPBLAS_STATUS_SUCCESS)
+    throw std::runtime_error("linear_hip: hipblasSetStream failed");
+  std::int32_t alpha = 1, beta = 0;
+  for (int r0 = 0; r0 < m; r0 += chunk) {
+    const int rows = std::min(chunk, m - r0);
+    auto* c_dev = static_cast<std::int32_t*>(scratch_i32.ensure(std::size_t(rows) * std::size_t(n) * sizeof(std::int32_t)));
+    const std::int8_t* a_ptr = static_cast<const std::int8_t*>(x.codes) + std::size_t(r0) * k;
+    const hipblasStatus_t st = hipblasGemmEx(
+        h, HIPBLAS_OP_T, HIPBLAS_OP_N, n, rows, k, &alpha, w.codes, HIP_R_8I, k, a_ptr, HIP_R_8I, k, &beta, c_dev,
+        HIP_R_32I, n, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT);
+    if (st != HIPBLAS_STATUS_SUCCESS)
+      throw std::runtime_error("linear_hip: hipblasGemmEx int8 failed with status " + std::to_string(int(st)));
+    const std::size_t total = std::size_t(rows) * std::size_t(n);
+    const int blocks = int(std::min<std::size_t>(std::size_t(65535), (total + 255) / 256));
+    int8_dequant_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+        c_dev, x.scale, w.scale, w.bias, y, r0, rows, n);
+    CUDA_CHECK(hipGetLastError());
+  }
 }
 
 void multiply_qkv_rope_d256_f16(const Coded&, const Weight&, const QkvRopeD256&, __half*, hipStream_t) {
@@ -288,37 +344,46 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
                                hipStream_t stream, __hip_bfloat16* act_out) {
   (void)scratch_f32;
   const int h = w.rows / 2;
-  __hip_bfloat16* act = act_out ? act_out : scratch_for<__hip_bfloat16>(std::size_t(x.rows) * h, sizeof(__hip_bfloat16));
+  __hip_bfloat16* act = act_out ? act_out : scratch_aux_for<__hip_bfloat16>(std::size_t(x.rows) * h, sizeof(__hip_bfloat16));
   multiply_swiglu(x, w, act, stream);
   return quantize(Input::plain, act, x.rows, h, fc2_codes_mem, stream);
 }
 
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, hipStream_t stream) {
-  (void)seed;
   require_convrot_cols(out.cols, "int8::quantize_weight");
   const std::size_t n = std::size_t(out.rows) * out.cols;
   auto* tmp = scratch_for<__hip_bfloat16>(n, sizeof(__hip_bfloat16));
   convert_f32_to_bf16(w, tmp, n, stream);
-  riverflash::hip::convrot_quantize_bf16(hb(tmp), static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols,
-                                         stream);
+  if (seed.has_value())
+    riverflash::hip::convrot_quantize_bf16_stochastic(hb(tmp), static_cast<std::int8_t*>(out.codes), out.scale, out.rows,
+                                                      out.cols, *seed, stream);
+  else
+    riverflash::hip::convrot_quantize_bf16(hb(tmp), static_cast<std::int8_t*>(out.codes), out.scale, out.rows,
+                                           out.cols, stream);
 }
 
 void quantize_weight_f16(const __half* w, std::optional<std::uint64_t> seed, const Weight& out, hipStream_t stream) {
-  (void)seed;
   require_convrot_cols(out.cols, "int8::quantize_weight_f16");
   const std::size_t n = std::size_t(out.rows) * out.cols;
   auto* tmp = scratch_for<__hip_bfloat16>(n, sizeof(__hip_bfloat16));
   convert_f16_to_bf16(w, tmp, n, stream);
-  riverflash::hip::convrot_quantize_bf16(hb(tmp), static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols,
-                                         stream);
+  if (seed.has_value())
+    riverflash::hip::convrot_quantize_bf16_stochastic(hb(tmp), static_cast<std::int8_t*>(out.codes), out.scale, out.rows,
+                                                      out.cols, *seed, stream);
+  else
+    riverflash::hip::convrot_quantize_bf16(hb(tmp), static_cast<std::int8_t*>(out.codes), out.scale, out.rows,
+                                           out.cols, stream);
 }
 
 void quantize_weight_bf16(const __hip_bfloat16* w, std::optional<std::uint64_t> seed, const Weight& out,
                           hipStream_t stream) {
-  (void)seed;
   require_convrot_cols(out.cols, "int8::quantize_weight_bf16");
-  riverflash::hip::convrot_quantize_bf16(hb(w), static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols,
-                                         stream);
+  if (seed.has_value())
+    riverflash::hip::convrot_quantize_bf16_stochastic(hb(w), static_cast<std::int8_t*>(out.codes), out.scale, out.rows,
+                                                      out.cols, *seed, stream);
+  else
+    riverflash::hip::convrot_quantize_bf16(hb(w), static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols,
+                                           stream);
 }
 
 void dequantize_weight(const Weight& w, float* out, hipStream_t stream) {

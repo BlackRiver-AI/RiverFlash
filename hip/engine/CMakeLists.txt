@@ -3,33 +3,43 @@ set(RF_ENGINE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set(RF_ENGINE_INC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(RF_THIRD_PARTY ${CMAKE_CURRENT_SOURCE_DIR}/../../native/third_party)
 set(RF_COMPAT ${RF_ENGINE_SRC}/core/hip_compat.h)
+find_library(RF_HIPBLAS_LIB hipblas PATHS /opt/rocm/core-10.0/lib REQUIRED)
 
 # Portable hipified kernels (excluding the paths replaced by rf_linear / rf_attn).
 file(GLOB_RECURSE RF_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${RF_ENGINE_SRC}/kernels/conv/conv1d.cu
   ${RF_ENGINE_SRC}/kernels/conv/conv1d.cpp
   ${RF_ENGINE_SRC}/kernels/conv/prepare.cu
+  ${RF_ENGINE_SRC}/kernels/conv/convolve_hip.cpp
+  ${RF_ENGINE_SRC}/kernels/conv/conv3d_bf16_stub.cpp
   ${RF_ENGINE_SRC}/kernels/norm/norm.cu
   ${RF_ENGINE_SRC}/kernels/norm/gn_bf16.cu
   ${RF_ENGINE_SRC}/kernels/rope/rope.cu
+  ${RF_ENGINE_SRC}/kernels/flash/flash_hip.cpp
   ${RF_ENGINE_SRC}/models/h3/kernels/*.cu
+  ${RF_ENGINE_SRC}/models/h3/kernels/video_vae_attn_hip.cpp
+  ${RF_ENGINE_SRC}/models/h3/kernels/video_vae_stubs.cpp
   ${RF_ENGINE_SRC}/models/qwen3vl/kernels/ops.cu
   ${RF_ENGINE_SRC}/models/common/sampler.cu
   ${RF_ENGINE_SRC}/models/common/guidance.cu
   ${RF_ENGINE_SRC}/models/common/liteca.cu
   ${RF_ENGINE_SRC}/models/common/horizon_basis.cu
   ${RF_ENGINE_SRC}/models/common/spectral_kernels.cu
+  ${RF_ENGINE_SRC}/models/common/hessian.cu
+  ${RF_ENGINE_SRC}/kernels/attn/online_softmax.cu
+  ${RF_ENGINE_SRC}/kernels/attn/attn_helpers_hip.cpp
+  ${RF_ENGINE_SRC}/kernels/common/l2_hip.cpp
 )
 # Not ported yet (P1/P2 or pending VAE/TAE/DWD kernel work): keep out of the default build.
-list(FILTER RF_KERNEL_SOURCES EXCLUDE REGEX "models/h3/kernels/(tae|dwd_kernels|video_vae_quant|video_vae_w4a4|video_vae_patch|video_vae_attn)\\.cu$")
+list(FILTER RF_KERNEL_SOURCES EXCLUDE REGEX "models/h3/kernels/(tae|dwd_kernels|video_vae_w4a4|video_vae_attn)\\.cu$")
 set_source_files_properties(${RF_KERNEL_SOURCES} PROPERTIES LANGUAGE HIP)
 add_library(rf_kernels STATIC ${RF_KERNEL_SOURCES})
-target_include_directories(rf_kernels PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} /opt/rocm/core-10.0/include/hipblaslt)
+target_include_directories(rf_kernels PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} /opt/rocm/core-10.0/include /opt/rocm/core-10.0/include/hipblaslt)
 target_compile_options(rf_kernels PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>
 )
 target_compile_definitions(rf_kernels PUBLIC TELA_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../native/assets")
-target_link_libraries(rf_kernels PUBLIC rf_core hip::device)
+target_link_libraries(rf_kernels PUBLIC rf_core hip::device ${RF_HIPBLAS_LIB})
 
 # ---- Norm / RoPE base kernels ----
 set(RF_NORM_SOURCES
@@ -44,11 +54,11 @@ target_compile_options(rf_norm PRIVATE
 target_link_libraries(rf_norm PUBLIC rf_core rf_backend hip::device)
 
 # ---- HIP linear layer (INT8 ConvRot + BF16) ----
-find_library(RF_HIPBLAS_LIB hipblas PATHS /opt/rocm/core-10.0/lib REQUIRED)
 set(RF_LINEAR_SOURCES
   ${RF_ENGINE_SRC}/kernels/linear/linear_hip.cpp
   ${RF_ENGINE_SRC}/kernels/linear/linear_stubs.cpp
   ${RF_ENGINE_SRC}/kernels/linear/blas_hip.cpp
+  ${RF_ENGINE_SRC}/kernels/linear/quant_stubs.cpp
 )
 set_source_files_properties(${RF_LINEAR_SOURCES} PROPERTIES LANGUAGE HIP)
 add_library(rf_linear STATIC ${RF_LINEAR_SOURCES})
@@ -69,13 +79,139 @@ target_link_libraries(rf_linear_smoke PRIVATE rf_linear rf_core rf_backend rf_no
 set(RF_ATTN_SOURCES ${RF_ENGINE_SRC}/kernels/attn/attn_hip.cpp)
 set_source_files_properties(${RF_ATTN_SOURCES} PROPERTIES LANGUAGE HIP)
 add_library(rf_attn STATIC ${RF_ATTN_SOURCES})
-target_include_directories(rf_attn PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
+target_include_directories(rf_attn PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
 target_compile_options(rf_attn PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
 target_link_libraries(rf_attn PUBLIC rf_core hip::device)
 
 add_executable(rf_attn_smoke tests/attn_smoke.hip)
-target_include_directories(rf_attn_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
+target_include_directories(rf_attn_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
 target_compile_options(rf_attn_smoke PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
 target_link_libraries(rf_attn_smoke PRIVATE rf_attn rf_core hip::device)
+
+add_executable(rf_flash_smoke tests/flash_smoke.hip)
+target_include_directories(rf_flash_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
+target_compile_options(rf_flash_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_flash_smoke PRIVATE rf_kernels rf_core rf_backend hip::device)
+
+add_executable(rf_conv_smoke tests/conv_smoke.hip)
+target_include_directories(rf_conv_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
+target_compile_options(rf_conv_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_conv_smoke PRIVATE rf_kernels rf_core hip::device ${RF_HIPBLAS_LIB})
+
+
+# ---- Host model / pipeline / engine library ----
+find_package(Threads REQUIRED)
+set(RF_HOST_SOURCES
+  ${RF_ENGINE_SRC}/nn/norm.cpp
+  ${RF_ENGINE_SRC}/nn/linear.cpp
+  ${RF_ENGINE_SRC}/nn/mlp.cpp
+  ${RF_ENGINE_SRC}/plan/dense.cpp
+  ${RF_ENGINE_SRC}/plan/make.cpp
+  ${RF_ENGINE_SRC}/plan/cache.cu
+  ${RF_ENGINE_SRC}/plan/spark.cpp
+  ${RF_ENGINE_SRC}/lora/keys.cpp
+  ${RF_ENGINE_SRC}/lora/stack.cpp
+  ${RF_ENGINE_SRC}/lora/fold.cu
+  ${RF_ENGINE_SRC}/lora/branch_stub.cpp
+  ${RF_ENGINE_SRC}/models/common/blob_store.cpp
+  ${RF_ENGINE_SRC}/models/common/dial.cpp
+  ${RF_ENGINE_SRC}/models/common/graph.cpp
+  ${RF_ENGINE_SRC}/models/common/liteca.cpp
+  ${RF_ENGINE_SRC}/models/common/plato_key.cpp
+  ${RF_ENGINE_SRC}/models/common/spectral.cpp
+  ${RF_ENGINE_SRC}/models/common/quantize.cpp
+  ${RF_ENGINE_SRC}/models/common/tokenizer.cpp
+  ${RF_ENGINE_SRC}/models/common/tokenizer_load.cpp
+  ${RF_ENGINE_SRC}/models/common/fit.cpp
+  ${RF_ENGINE_SRC}/models/common/tile.cpp
+  ${RF_ENGINE_SRC}/models/common/resample.cpp
+  ${RF_ENGINE_SRC}/models/common/vram.cpp
+  ${RF_ENGINE_SRC}/models/h3/adaln_prune.cpp
+  ${RF_ENGINE_SRC}/models/h3/controlnet.cpp
+  ${RF_ENGINE_SRC}/models/h3/layout.cpp
+  ${RF_ENGINE_SRC}/models/h3/lora_policy.cpp
+  ${RF_ENGINE_SRC}/models/h3/ref_lora.cpp
+  ${RF_ENGINE_SRC}/models/h3/step_head.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_branch.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_graph.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_liteca.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_quantize.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_weights.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_sampler.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_spectral.cpp
+  ${RF_ENGINE_SRC}/models/h3/dit_windowed.cpp
+  ${RF_ENGINE_SRC}/models/h3/refmod.cpp
+  ${RF_ENGINE_SRC}/models/h3/refmod_build.cpp
+  ${RF_ENGINE_SRC}/models/h3/options.cpp
+  ${RF_ENGINE_SRC}/models/h3/geometry.cpp
+  ${RF_ENGINE_SRC}/models/h3/pack.cpp
+  ${RF_ENGINE_SRC}/models/h3/request.cpp
+  ${RF_ENGINE_SRC}/models/h3/cache.cpp
+  ${RF_ENGINE_SRC}/models/h3/codecs.cpp
+  ${RF_ENGINE_SRC}/models/h3/codecopsd.cpp
+  ${RF_ENGINE_SRC}/models/h3/prompt_format.cpp
+  ${RF_ENGINE_SRC}/models/h3/pipeline.cpp
+  ${RF_ENGINE_SRC}/models/h3/pipeline/encode.cpp
+  ${RF_ENGINE_SRC}/models/h3/pipeline/inpaint.cpp
+  ${RF_ENGINE_SRC}/models/h3/pipeline/upscale.cpp
+  ${RF_ENGINE_SRC}/models/h3/video_vae.cpp
+  ${RF_ENGINE_SRC}/models/h3/video_vae_encode.cpp
+  ${RF_ENGINE_SRC}/models/h3/audio_vae.cpp
+  ${RF_ENGINE_SRC}/models/h3/audio_vae_weights.cpp
+  ${RF_ENGINE_SRC}/models/h3/latent_upscaler.cpp
+  ${RF_ENGINE_SRC}/models/h3/image_vae.cpp
+  ${RF_ENGINE_SRC}/models/h3/tae_stub.cpp
+  ${RF_ENGINE_SRC}/models/h3/dwd_stub.cpp
+  ${RF_ENGINE_SRC}/models/qwen3vl/qwen3vl.cpp
+  ${RF_ENGINE_SRC}/models/qwen3vl/weights.cpp
+  ${RF_ENGINE_SRC}/models/qwen3vl/tokens.cpp
+  ${RF_ENGINE_SRC}/engine/engine.cpp
+  ${RF_ENGINE_SRC}/engine/c_api.cpp
+  ${RF_ENGINE_SRC}/gpu/profile.cpp
+  ${RF_ENGINE_SRC}/engine/options.cpp
+  ${RF_ENGINE_SRC}/engine/banner.cpp
+  ${RF_ENGINE_SRC}/engine/media.cpp
+  ${RF_ENGINE_SRC}/engine/inpaint.cpp
+  ${RF_ENGINE_SRC}/engine/registry_hip.cpp
+)
+set_source_files_properties(
+  ${RF_ENGINE_SRC}/plan/cache.cu
+  ${RF_ENGINE_SRC}/lora/fold.cu
+  PROPERTIES LANGUAGE HIP)
+add_library(rf_host STATIC ${RF_HOST_SOURCES})
+target_include_directories(rf_host PUBLIC
+  ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY}
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela
+  /opt/rocm/core-10.0/include /opt/rocm/core-10.0/include/hipblaslt)
+target_compile_definitions(rf_host PUBLIC
+  TELA_STATIC TELA_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../native/assets")
+target_compile_options(rf_host PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_host PUBLIC
+  rf_kernels rf_linear rf_attn rf_norm rf_backend rf_core hip::device ${RF_HIPBLAS_LIB} Threads::Threads ${CMAKE_DL_LIBS})
+
+add_executable(rf_cli
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/main.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/render.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/quantize.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/refmod.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/preview.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/render_spec.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/serve/jobs.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/serve/routes.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela/serve/http.cpp
+)
+target_include_directories(rf_cli PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps/tela
+  ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../native/third_party/cpp-httplib
+  /opt/rocm/core-10.0/include /opt/rocm/core-10.0/include/hipblaslt)
+target_compile_options(rf_cli PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_cli PRIVATE rf_host Threads::Threads ${CMAKE_DL_LIBS})

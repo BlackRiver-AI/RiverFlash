@@ -440,13 +440,16 @@ int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
 
 const char* cuda_driver_library_name() noexcept {
 #ifdef _WIN32
-  return "nvcuda.dll";
+  return "amdhip64.dll";
 #else
-  return "libcuda.so.1";
+  return "libamdhip64.so";
 #endif
 }
 
 void* load_nvml_library() noexcept {
+  // RiverFlash HIP: NVIDIA NVML is not present on ROCm; VRAM accounting uses hipMemGetInfo.
+  return nullptr;
+#if 0
 #ifdef _WIN32
   if (HMODULE lib = LoadLibraryW(L"nvml.dll")) return static_cast<void*>(lib);
   try {
@@ -460,6 +463,7 @@ void* load_nvml_library() noexcept {
 #else
   if (void* lib = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL)) return lib;
   return ::dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+#endif
 #endif
 }
 

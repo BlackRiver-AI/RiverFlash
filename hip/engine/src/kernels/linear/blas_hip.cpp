@@ -126,17 +126,21 @@ void dense_gemm(const DenseGemm& g, hipStream_t stream) {
   const void* beta = &beta_f;
   if (g.compute == HIPBLAS_COMPUTE_16F) { alpha = &alpha_h; beta = &beta_h; }
 
+  // AMD gfx1151 has no TF32 tensor path; run TF32-requested GEMMs in full FP32.
+  hipblasComputeType_t compute = g.compute;
+  if (compute == HIPBLAS_COMPUTE_32F_FAST_TF32) compute = HIPBLAS_COMPUTE_32F;
+
   hipblasHandle_t h = handle();
   check_blas(hipblasSetStream(h, stream), "hipblasSetStream");
   if (g.batches > 1) {
     const long long sw = g.stride_w, sx = g.stride_x, sy = g.stride_y > 0 ? g.stride_y : static_cast<long long>(g.m) * g.n;
     check_blas(hipblasGemmStridedBatchedEx(
                    h, ta, tb, m_arg, n_arg, k_arg, alpha, g.w, g.ab_type, ldw, sw, g.x, g.ab_type, ldx, sx,
-                   beta, g.y, g.cd_type, ldy, sy, g.batches, g.compute, HIPBLAS_GEMM_DEFAULT),
+                   beta, g.y, g.cd_type, ldy, sy, g.batches, compute, HIPBLAS_GEMM_DEFAULT),
                "hipblasGemmStridedBatchedEx");
   } else {
     check_blas(hipblasGemmEx(h, ta, tb, m_arg, n_arg, k_arg, alpha, g.w, g.ab_type, ldw, g.x, g.ab_type, ldx,
-                             beta, g.y, g.cd_type, ldy, g.compute, HIPBLAS_GEMM_DEFAULT),
+                             beta, g.y, g.cd_type, ldy, compute, HIPBLAS_GEMM_DEFAULT),
                "hipblasGemmEx");
   }
   apply_bias(g, stream);

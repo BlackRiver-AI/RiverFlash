@@ -49,10 +49,18 @@ __device__ __forceinline__ void rotate_group16(float (&v)[16], float* sm, int t)
   }
 }
 
+__device__ __forceinline__ float quant_noise(std::uint64_t i, std::uint64_t seed) {
+  const std::uint64_t key = i + seed;
+  const std::uint32_t state = (std::uint32_t(key) ^ std::uint32_t(key >> 32)) * 747796405u + 2891336453u;
+  const std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return float(((word >> 22u) ^ word) >> 8) * 0x1.0p-24f;
+}
+
 // One warp per row. Two half-warps process two 256-element groups per iteration;
 // the loop count is uniform so the block barrier is always reached.
+template <bool Stochastic>
 __global__ void convrot_quantize_kernel(const hip_bfloat16* __restrict__ x, std::int8_t* __restrict__ codes,
-                                        float* __restrict__ scale, int cols) {
+                                        float* __restrict__ scale, int cols, std::uint64_t seed) {
   __shared__ float smem[2 * kSmemStride];
   const int row = static_cast<int>(blockIdx.x);
   const int lane = static_cast<int>(threadIdx.x);
@@ -97,7 +105,14 @@ __global__ void convrot_quantize_kernel(const hip_bfloat16* __restrict__ x, std:
     if (active) {
 #pragma unroll
       for (int j = 0; j < 16; ++j) {
-        int q = static_cast<int>(rintf(v[j] * inverse));
+        int q;
+        if constexpr (Stochastic) {
+          const std::size_t at = static_cast<std::size_t>(row) * cols + static_cast<std::size_t>(g) * 256 +
+                                 static_cast<std::size_t>(t) * 16 + j;
+          q = static_cast<int>(floorf(v[j] * inverse + quant_noise(at, seed)));
+        } else {
+          q = static_cast<int>(rintf(v[j] * inverse));
+        }
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
         cr[g * 256 + t * 16 + j] = static_cast<std::int8_t>(q);
       }
@@ -143,7 +158,12 @@ void convrot_dequantize_f32(const std::int8_t* codes, const float* scale, float*
 
 void convrot_quantize_bf16(const hip_bfloat16* x, std::int8_t* codes, float* scale,
                            int rows, int cols, hipStream_t stream) {
-  convrot_quantize_kernel<<<rows, 32, 0, stream>>>(x, codes, scale, cols);
+  convrot_quantize_kernel<false><<<rows, 32, 0, stream>>>(x, codes, scale, cols, 0);
+}
+
+void convrot_quantize_bf16_stochastic(const hip_bfloat16* x, std::int8_t* codes, float* scale,
+                                      int rows, int cols, std::uint64_t seed, hipStream_t stream) {
+  convrot_quantize_kernel<true><<<rows, 32, 0, stream>>>(x, codes, scale, cols, seed);
 }
 
 }  // namespace riverflash::hip

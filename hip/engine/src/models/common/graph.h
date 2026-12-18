@@ -211,7 +211,8 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKe
   }
 
   detail::GraphExecHandle exec_guard;
-  const hipError_t inst_err = hipGraphInstantiate(&exec_guard.exec, captured.graph, 0);
+  hipGraphNode_t error_node = nullptr;
+  const hipError_t inst_err = hipGraphInstantiate(&exec_guard.exec, captured.graph, &error_node, nullptr, 0);
   if (inst_err != hipSuccess || exec_guard.exec == nullptr) {
     (void)hipGetLastError();
     if (record_cuda_graph) perf::state().record_graph_off(perf::k_off_capture_failed);
