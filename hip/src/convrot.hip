@@ -105,7 +105,41 @@ __global__ void convrot_quantize_kernel(const hip_bfloat16* __restrict__ x, std:
   }
 }
 
+__global__ void convrot_dequantize_kernel(const std::int8_t* __restrict__ codes, const float* __restrict__ scale,
+                                          float* __restrict__ out, int cols) {
+  __shared__ float smem[2 * kSmemStride];
+  const int row = static_cast<int>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
+  const int sub = lane >> 4;
+  const int t = lane & 15;
+  float* sm = smem + sub * kSmemStride;
+  const int groups = cols / 256;
+  const int iters = (groups + 1) / 2;
+  const float row_scale = scale[row];
+  const std::int8_t* cr = codes + static_cast<std::size_t>(row) * cols;
+  float* orow = out + static_cast<std::size_t>(row) * cols;
+  for (int it = 0; it < iters; ++it) {
+    const int g = sub + it * 2;
+    const bool active = g < groups;
+    float v[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      v[j] = active ? static_cast<float>(cr[g * 256 + t * 16 + j]) * row_scale : 0.0f;
+    }
+    rotate_group16(v, sm, t);
+    if (active) {
+#pragma unroll
+      for (int j = 0; j < 16; ++j) orow[g * 256 + t * 16 + j] = v[j];
+    }
+  }
+}
+
 }  // namespace
+
+void convrot_dequantize_f32(const std::int8_t* codes, const float* scale, float* out,
+                            int rows, int cols, hipStream_t stream) {
+  convrot_dequantize_kernel<<<rows, 32, 0, stream>>>(codes, scale, out, cols);
+}
 
 void convrot_quantize_bf16(const hip_bfloat16* x, std::int8_t* codes, float* scale,
                            int rows, int cols, hipStream_t stream) {

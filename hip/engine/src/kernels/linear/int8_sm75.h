@@ -1,0 +1,16 @@
+#include "hip/hip_runtime.h"
+#pragma once
+
+#include "kernels/linear/linear.h"
+
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+
+namespace tela::linear::int8_sm75 {
+
+// Turing (< sm_80) INT8 GEMM backend: fp16/int8 mma.sync emulation, 32 KiB SMEM, no cp.async.
+void multiply(const Coded& x, const Weight& w, __hip_bfloat16* y, hipStream_t stream);
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, hipStream_t stream);
+void multiply_swiglu(const Coded& x, const Weight& w, __hip_bfloat16* y, hipStream_t stream);
+
+}  // namespace tela::linear::int8_sm75

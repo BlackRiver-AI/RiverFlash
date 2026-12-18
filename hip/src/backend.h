@@ -18,6 +18,9 @@ void bf16_gemm(const hip_bfloat16* a, const hip_bfloat16* b, float* c,
 // (weights stored [out, in]), C row-major bf16, bias optional.
 void bf16_gemm_nt(const hip_bfloat16* a, const hip_bfloat16* b, const hip_bfloat16* bias,
                   hip_bfloat16* c, int m, int n, int k, hipStream_t stream = nullptr);
+// Same as bf16_gemm_nt, but adds into c (residual accumulation).
+void bf16_gemm_nt_add(const hip_bfloat16* a, const hip_bfloat16* b, const hip_bfloat16* bias,
+                      hip_bfloat16* c, int m, int n, int k, hipStream_t stream = nullptr);
 
 // Groupwise INT8 GEMM with symmetric per-row/per-column group scales.
 // A: int8 [M,K] row-major,  a_scale: f32 [M, K/group]
@@ -33,12 +36,15 @@ void i8_groupwise_gemm(const std::int8_t* a, const float* a_scale,
 void i8_rowwise_gemm(const std::int8_t* a, const float* a_scale,
                      const std::int8_t* b, const float* b_scale,
                      hip_bfloat16* c, int m, int n, int k,
-                     hipStream_t stream = nullptr);
+                     hipStream_t stream = nullptr, const hip_bfloat16* bias = nullptr);
 
 // ConvRot INT8 activation quantization: 256-element 2D Walsh-Hadamard per group,
 // one absmax scale per row. Requires cols % 256 == 0.
 void convrot_quantize_bf16(const hip_bfloat16* x, std::int8_t* codes, float* scale,
                            int rows, int cols, hipStream_t stream = nullptr);
+// Inverse of the same orthogonal 256-point 2D Walsh-Hadamard: int8 codes * per-row scale -> float.
+void convrot_dequantize_f32(const std::int8_t* codes, const float* scale, float* out,
+                            int rows, int cols, hipStream_t stream = nullptr);
 
 // RMSNorm: y[r,i] = x[r,i] * w[i] / sqrt(mean(x[r,:]^2) + eps).
 void rmsnorm_bf16(const hip_bfloat16* x, const hip_bfloat16* w, hip_bfloat16* y,

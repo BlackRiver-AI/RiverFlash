@@ -36,6 +36,7 @@ __global__ void bf16_gemm_kernel(const hip_bfloat16* __restrict__ a,
 }
 
 // Weight layout: B is [N,K] row-major, so the logical KxN tile is col_major.
+template <bool Add>
 __global__ void bf16_gemm_nt_kernel(const hip_bfloat16* __restrict__ a,
                                     const hip_bfloat16* __restrict__ b,
                                     const hip_bfloat16* __restrict__ bias,
@@ -67,8 +68,14 @@ __global__ void bf16_gemm_nt_kernel(const hip_bfloat16* __restrict__ a,
     const int row = block_m + warp_m + r;
     const int out_col = block_n + warp_n + col;
     if (row < m && out_col < n) {
-      const float v = tiles[warp][idx] + (bias ? static_cast<float>(bias[out_col]) : 0.0f);
-      c[static_cast<std::size_t>(row) * n + out_col] = hip_bfloat16(v);
+      float v = tiles[warp][idx] + (bias ? static_cast<float>(bias[out_col]) : 0.0f);
+      if constexpr (Add) {
+        const std::size_t at = static_cast<std::size_t>(row) * n + out_col;
+        v += static_cast<float>(c[at]);
+        c[at] = hip_bfloat16(v);
+      } else {
+        c[static_cast<std::size_t>(row) * n + out_col] = hip_bfloat16(v);
+      }
     }
   }
 }
@@ -79,7 +86,14 @@ void bf16_gemm_nt(const hip_bfloat16* a, const hip_bfloat16* b, const hip_bfloat
                   hip_bfloat16* c, int m, int n, int k, hipStream_t stream) {
   const dim3 block(128);
   const dim3 grid((n + 31) / 32, (m + 31) / 32);
-  bf16_gemm_nt_kernel<<<grid, block, 0, stream>>>(a, b, bias, c, m, n, k);
+  bf16_gemm_nt_kernel<false><<<grid, block, 0, stream>>>(a, b, bias, c, m, n, k);
+}
+
+void bf16_gemm_nt_add(const hip_bfloat16* a, const hip_bfloat16* b, const hip_bfloat16* bias,
+                      hip_bfloat16* c, int m, int n, int k, hipStream_t stream) {
+  const dim3 block(128);
+  const dim3 grid((n + 31) / 32, (m + 31) / 32);
+  bf16_gemm_nt_kernel<true><<<grid, block, 0, stream>>>(a, b, bias, c, m, n, k);
 }
 
 void bf16_gemm(const hip_bfloat16* a, const hip_bfloat16* b, float* c,

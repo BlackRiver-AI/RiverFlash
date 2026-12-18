@@ -67,3 +67,17 @@ add_executable(rf_convrot_smoke
 target_include_directories(rf_convrot_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${ROCWMMA_INCLUDE})
 target_link_libraries(rf_convrot_smoke PRIVATE hip::device)
 target_compile_options(rf_convrot_smoke PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument>)
+
+add_library(rf_backend STATIC
+  src/gemm_bf16.hip
+  src/gemm_i8_groupwise.hip
+  src/gemm_i8_rowwise.hip
+  src/convrot.hip
+  src/norm_rope.hip
+  src/attn_bf16.hip
+)
+target_include_directories(rf_backend PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${ROCWMMA_INCLUDE})
+target_link_libraries(rf_backend PUBLIC hip::device)
+target_compile_options(rf_backend PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument>)
+
+add_subdirectory(engine)

@@ -11,7 +11,8 @@ using namespace rocwmma;
 
 __global__ void i8_rowwise_kernel(const std::int8_t* __restrict__ a, const float* __restrict__ a_scale,
                                   const std::int8_t* __restrict__ b, const float* __restrict__ b_scale,
-                                  hip_bfloat16* __restrict__ c, int m, int n, int k) {
+                                  hip_bfloat16* __restrict__ c, int m, int n, int k,
+                                  const hip_bfloat16* __restrict__ bias) {
   __shared__ std::int32_t tiles[4][256];
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -38,7 +39,8 @@ __global__ void i8_rowwise_kernel(const std::int8_t* __restrict__ a, const float
     const int row = block_m + warp_m + r;
     const int out_col = block_n + warp_n + col;
     if (row < m && out_col < n) {
-      const float v = static_cast<float>(tiles[warp][idx]) * a_scale[row] * b_scale[out_col];
+      float v = static_cast<float>(tiles[warp][idx]) * a_scale[row] * b_scale[out_col];
+      if (bias) v += static_cast<float>(bias[out_col]);
       c[static_cast<std::size_t>(row) * n + out_col] = hip_bfloat16(v);
     }
   }
@@ -49,10 +51,10 @@ __global__ void i8_rowwise_kernel(const std::int8_t* __restrict__ a, const float
 void i8_rowwise_gemm(const std::int8_t* a, const float* a_scale,
                      const std::int8_t* b, const float* b_scale,
                      hip_bfloat16* c, int m, int n, int k,
-                     hipStream_t stream) {
+                     hipStream_t stream, const hip_bfloat16* bias) {
   const dim3 block(128);
   const dim3 grid((n + 31) / 32, (m + 31) / 32);
-  i8_rowwise_kernel<<<grid, block, 0, stream>>>(a, a_scale, b, b_scale, c, m, n, k);
+  i8_rowwise_kernel<<<grid, block, 0, stream>>>(a, a_scale, b, b_scale, c, m, n, k, bias);
 }
 
 }  // namespace riverflash::hip
