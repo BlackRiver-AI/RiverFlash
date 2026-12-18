@@ -30,13 +30,15 @@ cmake --build hip/build -j
 ./hip/build/engine/rf_attn_smoke
 ./hip/build/engine/rf_dwd_smoke
 ./hip/build/engine/rf_spark_smoke
+./hip/build/engine/rf_relayvsr_smoke
 ```
 
 Complete native H3 renders are documented in [RESULTS.md](RESULTS.md): the
 Ref2VA 6-step video-VAE run, the FL2VA + pi-H3 1.5 2-step DWD run, the hybrid
-FL2VA + Ref2VA-conditioned DWD run, and the Spark sparse-attention hybrid
-render (all 832x480, 73 frames, synchronized 32 kHz stereo audio, DWD paths
-without video VAE decode).
+FL2VA + Ref2VA-conditioned DWD run, the Spark sparse-attention hybrid render
+(all 832x480, 73 frames, synchronized 32 kHz stereo audio, DWD paths without
+video VAE decode), and native RelayVSR x2/x4 upscaling (standalone and chained
+after H3 DWD).
 
 Current output:
 
@@ -65,7 +67,9 @@ SMOKE OK
 | H3 pi-H3 1.5 DWD head | native HIP projection/expand/RoPE/QKV-split/unpatchify + rocWMMA indexed window attention (64 query rows/block, 32-key tiles, online softmax); FL2VA base + pi-H3 2/4-step adapter overlay/LoRA fold; 8-layer INT8/BF16 pixel refiner; bypasses video VAE decode | `rf_dwd_smoke`: all 7 kernels match CPU; indexed attention max_abs `0.00195` with tail masking and multi-tile queries; 832x480 73-frame 2-step render verified (see RESULTS.md) |
 | H3 Spark sparse attention | native HIP port: rocWMMA BF16 reblock, FP16 reblock scoring, quantize/summarize, INT8 route score restricted to sparse tiles, exact INT8 QK + native INT8 WMMA PV (`P-128` exact correction) with register-state 2-lane/row softmax, summary keys/dense suffix; HIP Graph capture of Spark + cached reblock permutations; gfx1151 reports `mma_int8`, FP8/FP4 rejected | `rf_spark_smoke`: reblock factor/project, 8580-token bijection, large-dim route oracle 0 mismatches, quantize/summarize oracle, exact sparse/dense oracle max_abs `0.00195`; 311-frame production Spark hybrid optimized from 520.1 s to 318.4 s wall (see RESULTS.md) |
 | `flash::attend` | HIP flash attention for Qwen3-VL / video VAE: GQA, causal/full, segments, prefix KV, key_bias, QK RMSNorm/RoPE, head_dim 64/72/128 | `rf_flash_smoke`: max_abs ≈0.0019 across all modes, prefix KV exact |
-| conv3d | HIP im2col + hipBLAS GEMM/exact int32 epilogue; FP16 & INT8 ConvRot weight preparation | `rf_conv_smoke`: fp16 max_abs 0.00191, int8_rot max_abs 0.00257 |
+| conv3d | HIP im2col + hipBLAS GEMM/exact int32 epilogue; FP16 & INT8 ConvRot weight preparation; BF16 `kt=1` Conv3d via im2col + bf16 GEMM (`conv3d_bf16_hip.cpp`) | `rf_conv_smoke`: fp16 max_abs 0.00191, int8_rot max_abs 0.00257; RelayVSR DiT/Flash VAE end-to-end verified |
+| RelayVSR window attention | rocWMMA BF16 2D-window flash attention (`window2d.cu`): 4 warps/block, 8x8 query tiles, per-plane union key boxes with exact per-query masks, GQA, online softmax, explicit planes and self-attention causal windows | `rf_relayvsr_smoke`: 4 CPU-oracle cases max_abs ≤ `0.0039` (D64/D128, clamp/clip, GQA, causal/self) |
+| RelayVSR pipeline | native RelayVSR DiT (INT8 ConvRot) + Flash VAE (FP32) host pipeline and kernels; standalone `--upscaler relayvsr-x2/x4:detail=...` and chained after H3 DWD; original FPS, frame count and audio preserved | 311-frame 832x480 → 1664x960 x2 production artifact in 86.7 s wall; 73-frame H3 DWD + x2 chain in 106.8 s wall; 4-frame x4 smoke |
 | Video VAE kernels | ported patch/quant kernels, BF16 attention via `flash::attend`, encoder/decoder wired | used in verified end-to-end render |
 | Audio VAE | conv1d/audio_vae kernels + hipBLAS dense GEMM | decoded synchronized 32 kHz stereo AAC in verified render |
 | Full host engine + CLI | all `nn`, `models/h3`, `models/qwen3vl`, `plan`, `lora` fold, `engine`, `apps/tela` compiled as HIP; `rf_cli render` produces MP4 | complete Ref2VA video-VAE run and pi-H3 1.5 DWD 2-step run verified (see RESULTS.md) |
@@ -204,15 +208,38 @@ characters present, native audio non-silent (RMS `0.1179`, peak `0.9992`).
 The baseline artifact/log are preserved alongside as `*_baseline.mp4`; see
 [RESULTS.md](RESULTS.md) for the profile, Oracle checks and integrity details.
 
+## Native RelayVSR upscale (standalone and chained after H3 DWD)
+
+`rf_cli render` also runs RelayVSR x2/x4 natively on `gfx1151`:
+
+- Standalone: `rf_cli render -i input.mp4 --upscaler relayvsr-x2:detail=1 -o out.mp4`
+  (or `relayvsr-x4`). On the 311-frame production artifact (832x480, 24 fps,
+  12.958 s, stereo AAC), x2 produced `1664x960`, 311 frames, 24 fps and
+  preserved the audio stream in `1:26.68` wall (`28.35 s` DiT / `55.68 s`
+  Flash VAE decode, peak `7.11 GiB`). A 4-frame 128x128 x4 smoke produced
+  `512x512` with the same 4 frames, 24 fps and audio.
+- Chained after H3 DWD: append `--upscaler relayvsr-x2:detail=1` to the H3
+  render command. A 73-frame FL2VA + 4-ref Ref2VA + DWD 2-step render chained
+  with x2 completed in `1:46.78` wall and produced `1664x960`, 73 frames,
+  24 fps and `3.042 s` stereo AAC; the base H3 stage reported
+  `cuda_graph=ON(nodes=2550,replays=1)`.
+- `TELA_PROGRESS=1` emits line-oriented `[tela:progress] stage=... step=...
+  steps=... block=... blocks=... frames=... width=... height=... stage_ms=...`
+  events on stderr for both H3 and RelayVSR renders without changing output.
+
+See [RESULTS.md](RESULTS.md) Milestone 7 for exact commands, hashes, frame,
+audio and quality checks.
+
 ## Explicitly unsupported on gfx1151 (fail-fast)
 
 These paths are not silently emulated; they throw a clear error if requested:
 Spark listed key tiles and chunked-QKV Spark paths, KV reuse, chunked QKV
 attention (`--qkv-chunk`), runtime `:branch` LoRA adapters (folded LoRA works),
 INT4/W4A8/NVFP4 DiT and video-VAE paths, INT4 calibration/quantisation, TAE
-preview decoder, BF16 latent upscaler conv3d, and auxiliary model families
-(SeedVR2, RelayVSR, Ideogram 4.6). Full non-chunked Spark routed attention is
-supported on gfx1151; explicit FP8/FP4 attention requests are rejected.
+preview decoder, H3 latent-upscaler conv3d (`kt=3`; the `kt=1` BF16 Conv3d
+used by RelayVSR is implemented), and other auxiliary model families
+(SeedVR2, Ideogram 4.6). Full non-chunked Spark routed attention is supported
+on gfx1151; explicit FP8/FP4 attention requests are rejected.
 Use `--qkv-chunk off --lora <file>:1.0:fold` and the INT8/INT8-ConvRot
 checkpoints for the verified paths; DWD decoding uses
 `--dwd-adapter <pi_h3_1_5_*step_dwd_adapter.safetensors>` on the compatible

@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -520,6 +522,37 @@ void run_dry_run(const RenderCli& cli) {
   std::fwrite(out.data(), 1, out.size(), stdout);
 }
 
+// Optional line-oriented progress events for non-HUD callers (Riverfield's native
+// backend). Enabled only when TELA_PROGRESS=1; does not alter rendering or HUD behavior.
+struct EnvProgress {
+  static bool enabled() {
+    const char* value = std::getenv("TELA_PROGRESS");
+    return value && *value && std::strcmp(value, "0") != 0;
+  }
+  static const char* stage_name(tela_stage stage) {
+    switch (stage) {
+      case TELA_STAGE_ENCODE_START: return "encode_start";
+      case TELA_STAGE_ENCODE_DONE: return "encode_done";
+      case TELA_STAGE_SAMPLE_START: return "sample_start";
+      case TELA_STAGE_BLOCK: return "block";
+      case TELA_STAGE_STEP_X0: return "step_x0";
+      case TELA_STAGE_DECODE_START: return "decode_start";
+      case TELA_STAGE_DECODE_DONE: return "decode_done";
+      case TELA_STAGE_DONE: return "done";
+      case TELA_STAGE_CALIBRATE: return "calibrate";
+    }
+    return "unknown";
+  }
+  static void callback(void*, const tela_progress_event* ev) {
+    if (!ev) return;
+    std::fprintf(stderr,
+                 "[tela:progress] stage=%s step=%d steps=%d block=%d blocks=%d frames=%d width=%d height=%d stage_ms=%.3f\n",
+                 stage_name(ev->stage), ev->step, ev->steps, ev->block, ev->blocks, ev->frames, ev->width,
+                 ev->height, ev->stage_ms);
+    std::fflush(stderr);
+  }
+};
+
 struct Engine {
   tela_engine* handle = nullptr;
   explicit Engine(const std::vector<std::string>& options, tela_progress_fn fn = nullptr, void* ctx = nullptr) {
@@ -623,7 +656,9 @@ void run_request(const RenderCli& cli) {
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
     open_hud = std::make_unique<PreviewHud>(cli.output.filename().string(), cli.preview_scale);
-  const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
+  const Engine engine(cli.spec.options,
+                      open_hud ? PreviewHud::callback : (EnvProgress::enabled() ? EnvProgress::callback : nullptr),
+                      open_hud ? static_cast<void*>(open_hud.get()) : nullptr);
   HudDetachGuard detach{engine.handle, open_hud};
   tela_inputs inputs{};
   inputs.request = cli.request.c_str();
@@ -727,7 +762,9 @@ void run_clips(const RenderCli& cli) {
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
     open_hud = std::make_unique<PreviewHud>(cli.output.empty() ? std::string("render") : cli.output.filename().string(),
                                             cli.preview_scale);
-  const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
+  const Engine engine(engine_options,
+                      open_hud ? PreviewHud::callback : (EnvProgress::enabled() ? EnvProgress::callback : nullptr),
+                      open_hud ? static_cast<void*>(open_hud.get()) : nullptr);
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
   tela_output_spec init_spec{};
@@ -879,7 +916,9 @@ void run_shots(const RenderCli& cli) {
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
     open_hud = std::make_unique<PreviewHud>("storyboard", cli.preview_scale);
-  const Engine engine(cli.spec.options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
+  const Engine engine(cli.spec.options,
+                      open_hud ? PreviewHud::callback : (EnvProgress::enabled() ? EnvProgress::callback : nullptr),
+                      open_hud ? static_cast<void*>(open_hud.get()) : nullptr);
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
   tela_output_spec init_spec{};

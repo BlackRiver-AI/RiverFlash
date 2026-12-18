@@ -11,7 +11,7 @@ file(GLOB_RECURSE RF_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${RF_ENGINE_SRC}/kernels/conv/conv1d.cpp
   ${RF_ENGINE_SRC}/kernels/conv/prepare.cu
   ${RF_ENGINE_SRC}/kernels/conv/convolve_hip.cpp
-  ${RF_ENGINE_SRC}/kernels/conv/conv3d_bf16_stub.cpp
+  ${RF_ENGINE_SRC}/kernels/conv/conv3d_bf16_hip.cpp
   ${RF_ENGINE_SRC}/kernels/norm/norm.cu
   ${RF_ENGINE_SRC}/kernels/norm/gn_bf16.cu
   ${RF_ENGINE_SRC}/kernels/rope/rope.cu
@@ -35,6 +35,8 @@ file(GLOB_RECURSE RF_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${RF_ENGINE_SRC}/kernels/attn/spark/route.cu
   ${RF_ENGINE_SRC}/kernels/attn/spark/exact.cu
   ${RF_ENGINE_SRC}/kernels/attn/spark/spark.cu
+  ${RF_ENGINE_SRC}/kernels/attn/window2d.cu
+  ${RF_ENGINE_SRC}/models/relayvsr/kernels/ops.cu
   ${RF_ENGINE_SRC}/kernels/common/l2_hip.cpp
 )
 # Not ported yet (P1/P2 or pending VAE/TAE kernel work): keep out of the default build.
@@ -115,6 +117,12 @@ target_compile_options(rf_dwd_smoke PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
 target_link_libraries(rf_dwd_smoke PRIVATE rf_kernels rf_core hip::device)
 
+add_executable(rf_relayvsr_smoke tests/relayvsr_smoke.hip)
+target_include_directories(rf_relayvsr_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
+target_compile_options(rf_relayvsr_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_relayvsr_smoke PRIVATE rf_kernels rf_core hip::device)
+
 add_executable(rf_conv_smoke tests/conv_smoke.hip)
 target_include_directories(rf_conv_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
 target_compile_options(rf_conv_smoke PRIVATE
@@ -189,6 +197,12 @@ set(RF_HOST_SOURCES
   ${RF_ENGINE_SRC}/models/qwen3vl/qwen3vl.cpp
   ${RF_ENGINE_SRC}/models/qwen3vl/weights.cpp
   ${RF_ENGINE_SRC}/models/qwen3vl/tokens.cpp
+  ${RF_ENGINE_SRC}/models/relayvsr/dit.cpp
+  ${RF_ENGINE_SRC}/models/relayvsr/dit_weights.cpp
+  ${RF_ENGINE_SRC}/models/relayvsr/flash_vae.cpp
+  ${RF_ENGINE_SRC}/models/relayvsr/options.cpp
+  ${RF_ENGINE_SRC}/models/relayvsr/pipeline.cpp
+  ${RF_ENGINE_SRC}/models/relayvsr/schedule.cpp
   ${RF_ENGINE_SRC}/engine/engine.cpp
   ${RF_ENGINE_SRC}/engine/c_api.cpp
   ${RF_ENGINE_SRC}/gpu/profile.cpp

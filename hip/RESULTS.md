@@ -4,6 +4,60 @@ Host: AMD Radeon 8060S Graphics (`gfx1151`), 112 GiB visible unified memory,
 ROCm core-10.0 / HIP 7.15 / clang 23 / rocWMMA 2.2.1.
 Date: 2026-12-18.
 
+## Milestone 7: native RelayVSR x2/x4 upscaling and H3 DWD chaining
+
+Ported RelayVSR to the `gfx1151` HIP backend while keeping the upstream CUDA
+tree under `native/` untouched:
+
+- `kernels/attn/window2d.cu` replaced by a native rocWMMA BF16 2D-window
+  attention kernel: four warps per block over an 8x8 spatial query tile, union
+  key boxes per plane with exact per-query masks, GQA head mapping, online
+  softmax, explicit-plane and self-attention causal-window modes, head dim 64
+  and 128.
+- `kernels/conv/conv3d_bf16_hip.cpp` implements the BF16 `kt=1` 3D convolution
+  used by RelayVSR's DiT `lq_conv2` and Flash VAE `lr_conv2`/`lr_conv4` via
+  HIP im2col + the native bf16 GEMM path and a float bias/residual epilogue
+  (the former fail-fast stub is gone; `kt=3` H3 latent upscaler still fails
+  explicitly).
+- Registered the RelayVSR host model family (`models/relayvsr/*`) and its
+  kernels in `rf_cli`. `kernels/attn/window2d.cu` and RelayVSR ops are built
+  into `rf_kernels`.
+- Added `tests/relayvsr_smoke.hip` (`rf_relayvsr_smoke`): CPU-oracle checks
+  for explicit planes, clamp/clip windows, self-attention causal windows, GQA
+  and D64/D128 (all 4 cases `max_abs` ≤ `0.00390625`).
+- `TELA_PROGRESS=1` now emits stderr `[tela:progress]` stage/step/block events
+  for `rf_cli render` (H3 and RelayVSR), with no effect when unset.
+
+Validation artifacts (kept outside the git tree, not redistributed):
+
+- **x2 on the 311-frame production artifact**: input
+  `riverflash_prod_dwd2step_ref2va_spark_4ref_832x480_311f.mp4` (832x480,
+  24 fps, 311 frames, 12.958 s, AAC 32 kHz stereo) →
+  `--upscaler relayvsr-x2:detail=1` output `1664x960`, H.264 High/yuv420p,
+  24 fps, **311 frames**, 12.958 s, AAC 32 kHz stereo 12.960 s, 7,781,937 bytes,
+  SHA-256 `8e4da0b416b7ed4698b2e304f7d54962aefc3cc6e50ec4950643c6e5843c1d6e`.
+  Wall `1:26.68` (pipeline `84.55 s`; RelayVSR DiT `28.35 s`, Flash VAE decode
+  `55.68 s`, peak VRAM `7.11 GiB`; load `0.50 s`). Decoded audio sample count
+  matched the input (829,440 samples); after re-encoding, max abs PCM delta
+  was `0.0467`. Downscaled x2 output vs input mean abs pixel difference was
+  `5.64` (p99 `27.5`), confirming a restored upscale rather than a resized
+  copy; sampled frames 0/155/310 inspected clean, brightness `80.1–84.1`,
+  mean adjacent-frame diff `1.60`, no blank/corrupt frames.
+- **x4 smoke**: 4-frame 128x128 clip → `--upscaler relayvsr-x4:detail=1`
+  produced `512x512`, 4 frames, 24 fps, AAC 32 kHz stereo (input preserved);
+  wall `3.41 s`, peak VRAM `5.06 GiB`.
+- **Chained H3 DWD + RelayVSR x2**: FL2VA DiT + 4 independent `--ref`
+  references + pi-H3 1.5 2-step DWD + Spark top-k 20% + HIP Graph + native
+  audio at 832x480 / 73 frames, with `--upscaler relayvsr-x2:detail=1`:
+  base H3 stage `cuda_graph=ON(nodes=2550,replays=1)` finished in `84.5 s`
+  (DiT `67.07 s`, DWD head decode `0.22 s`, no video VAE decode), then the
+  upscaler deloaded the base generator (`upscaler_deload_base_mib=20515`) and
+  completed in `21.65 s` (RelayVSR DiT `7.71 s`, Flash VAE `13.45 s`); total
+  wall `1:46.78` (`106.8 s`). Output: `1664x960`, H.264 High/yuv420p, 24 fps,
+  73 frames, 3.041667 s, AAC 32 kHz stereo 3.042 s, 2,080,376 bytes;
+  SHA-256 `5db5fe42a335e7c8f76aaf518b5bdb68a04c703fd2b76bc823fe0c22da9b4d82`;
+  both characters/audio preserved.
+
 ## Milestone 6: gfx1151 inference performance optimization (recovery baseline -> optimized)
 
 Recovery baseline frozen at tag `recovery-baseline-20261218` (commit `6e47b78`);

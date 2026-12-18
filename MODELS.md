@@ -28,6 +28,10 @@ shown below:
 | Ref2VA LoRA | `loras/pika_h3_flex_ref2va_v1_bf16.safetensors` | 1,956,172,304 B (1.8 GiB) | Folded at load (`:fold`); use with the Ref2VA DiT base |
 | DWD adapter (2-step) | `loras/pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` | 2,192,176,240 B (2.0 GiB) | 73 weight overrides + 138 folded LoRA pairs; SHA-256 `486ec7a69badeafadc12876c6a45321f83dcbfb55775dd4f222e04657a3a9a5c`; requires FL2VA base |
 | DWD adapter (4-step) | `loras/pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` | 2,192,176,240 B (2.0 GiB) | SHA-256 `107f17aa1b6e4e228f0fdfd7620090546c6b23fdc6a90d515a33dcfff7b7f3a6`; smoke-verified at 320x512/5 frames |
+| RelayVSR x2 DiT | `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` | 5.16 GiB class | Apache-2.0 (`Comfy-Org/RelayVSR`); used for native `--upscaler relayvsr-x2` and chained H3 + RelayVSR x2 |
+| RelayVSR x4 DiT | `diffusion_models/relayvsr_x4_int8_convrot.safetensors` | 5.16 GiB class | Apache-2.0 (`Comfy-Org/RelayVSR`); used for native `--upscaler relayvsr-x4` |
+| RelayVSR Flash VAE x2 | `vae/relayvsr_flash_vae_x2_fp32.safetensors` | 0.13 GiB class | Apache-2.0 (`Comfy-Org/RelayVSR`); per-frame decoder for x2 |
+| RelayVSR Flash VAE x4 | `vae/relayvsr_flash_vae_x4_fp32.safetensors` | 0.13 GiB class | Apache-2.0 (`Comfy-Org/RelayVSR`); per-frame decoder for x4 |
 
 The full verified stack (both DiT checkpoints, text encoder, Plato key, video
 and audio VAEs, Ref2VA LoRA and both DWD adapters) occupies about **57 GiB**
@@ -57,9 +61,13 @@ repositories:
 - **Plato key:** calibration projection file produced/obtained under the
   upstream Tela Plato-key tooling and source data terms; it is not part of the
   RiverFlash or Tela software license.
-- **Additional 4-bit/upscaler/etc. checkpoints** mentioned in upstream Tela
-  documentation are not ported/validated on `gfx1151` and are not required for
-  the verified RiverFlash stack.
+- **RelayVSR x2/x4 DiT and Flash VAE:** obtain from
+  [`Comfy-Org/RelayVSR`](https://huggingface.co/Comfy-Org/RelayVSR)
+  (Apache-2.0). The DiT and Flash VAE must use the same factor; these are the
+  native RelayVSR upscaler checkpoints validated on `gfx1151`.
+- **Additional 4-bit/latent-upscaler/etc. checkpoints** mentioned in upstream
+  Tela documentation are not ported/validated on `gfx1151` and are not required
+  for the verified RiverFlash stack.
 
 ## Weight redistribution policy
 

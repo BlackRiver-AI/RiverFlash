@@ -59,6 +59,7 @@ Run the native smoke checks:
 ./hip/build/engine/rf_flash_smoke
 ./hip/build/engine/rf_conv_smoke
 ./hip/build/engine/rf_spark_smoke
+./hip/build/engine/rf_relayvsr_smoke
 ```
 
 The engine binary is `hip/build/engine/rf_cli`. See [`hip/README.md`](hip/README.md)
@@ -165,18 +166,28 @@ native 32 kHz stereo audio, actual measured wall/DiT/peak pipeline VRAM):
 | FL2VA + true Ref2VA conditioning + DWD 2-step | 1:12.49 (72.49 s) | 62.49 s | 21.44 GiB |
 | Spark hybrid (pre-graph build) | 0:59.26 (59.26 s) | 49.43 s | 21.44 GiB |
 
+Native RelayVSR upscaling (`--upscaler relayvsr-x2:detail=1` or `x4`) is also
+ported to `gfx1151`. On the same 311-frame production artifact, RelayVSR x2
+produced `1664x960`, 311 frames, 24 fps with the original stereo audio in
+**`1:26.68`** wall (`28.35 s` DiT, `55.68 s` Flash VAE decode, peak `7.11 GiB`);
+a 73-frame H3 DWD render chained with RelayVSR x2 completed in `1:46.78` wall
+and `1664x960` output. See [Milestone 7](hip/RESULTS.md) for integrity and
+quality details.
+
 ## Scope and known limitations
 
 Verified on `gfx1151`: dense INT8 ConvRot inference with folded LoRA (Ref2VA,
 video VAE decode), FL2VA + pi-H3 1.5 2/4-step DWD decode without video VAE
 decoder, true multi-reference `--ref` conditioning, full non-chunked Spark
-routed sparse attention, HIP Graph capture, and native synchronized audio.
+routed sparse attention, HIP Graph capture, native synchronized audio, and
+native RelayVSR x2/x4 video upscaling (standalone or chained after H3 DWD).
 
 Unsupported paths fail explicitly: Spark listed/chunked key-tile and chunked-QKV
 paths, KV reuse, chunked QKV (`--qkv-chunk`), runtime `:branch` LoRA adapters,
 INT4/W4A8/NVFP4 DiT or video VAE paths, INT4 calibration, TAE preview decoder,
-BF16 latent upscaler conv3d, other model families, and explicit FP8/FP4
-attention requests. See [`hip/README.md`](hip/README.md) for details.
+H3 latent-upscaler conv3d (`kt=3`), other model families (SeedVR2, Ideogram
+4.6), and explicit FP8/FP4 attention requests. See
+[`hip/README.md`](hip/README.md) for details.
 
 ## Licensing, attribution and provenance
 

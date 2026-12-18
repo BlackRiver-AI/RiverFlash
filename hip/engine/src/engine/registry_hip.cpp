@@ -1,11 +1,12 @@
-// RiverFlash HIP model family registry: only the MiniMax-H3 family is wired
-// into this engine. Encoder quantisation export and auxiliary model families
-// (SeedVR2, RelayVSR, Ideogram 4.6) are intentionally not registered.
+// RiverFlash HIP model family registry: MiniMax-H3 and native RelayVSR are wired
+// into this engine. Encoder quantisation export and other auxiliary families
+// (SeedVR2, Ideogram 4.6) are intentionally not registered.
 #include "hip/hip_runtime.h"
 #include "engine/engine_internal.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/h3/refmod.h"
+#include "models/relayvsr/pipeline.h"
 
 #include <stdexcept>
 #include <string>
@@ -21,7 +22,7 @@ RefModSummary build_refmod(const RefModBuild& req) { return refmod::build_bundle
 namespace detail {
 
 std::span<const Family> builtin_families() {
-  static const Family k_families[] = {models::h3::family()};
+  static const Family k_families[] = {models::h3::family(), models::relayvsr::family()};
   return k_families;
 }
 
