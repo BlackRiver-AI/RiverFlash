@@ -16,6 +16,24 @@ find_package(rocblas QUIET)
 # The distro may ship a partial /usr/include/rocwmma; always prefer the ROCm tree.
 set(ROCWMMA_INCLUDE "/opt/rocm/core-10.0/include/rocwmma" CACHE PATH "rocWMMA include directory")
 
+
+file(GLOB RF_CORE_SOURCES CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine/src/core/*.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine/src/core/os/*.cpp)
+add_library(rf_core STATIC ${RF_CORE_SOURCES})
+set_source_files_properties(${RF_CORE_SOURCES} PROPERTIES LANGUAGE HIP)
+target_include_directories(rf_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../native/third_party
+)
+target_link_libraries(rf_core PUBLIC hip::device ${CMAKE_DL_LIBS})
+target_compile_options(rf_core PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${CMAKE_CURRENT_SOURCE_DIR}/engine/src/core/hip_compat.h>)
+
+add_executable(rf_core_smoke tests/core_smoke.hip)
+target_link_libraries(rf_core_smoke PRIVATE rf_core hip::device)
+
 add_executable(rf_smoke
   tests/smoke.hip
   src/gemm_bf16.hip

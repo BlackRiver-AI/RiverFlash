@@ -34,6 +34,7 @@ SMOKE OK
 |---|---|---|
 | `bf16_gemm` | native gfx1151 WMMA through rocWMMA, 16x16x16 wave32 fragments | checked against a float CPU oracle |
 | `i8_groupwise_gemm` | INT8 per-row/per-column group scales, int32 dot accumulation | checked against an int32 + scale CPU oracle |
+| `rf_core` | hipified upstream core: HIP arena/heap/ring/pinned uploader, safetensors streaming, OS helpers | `rf_core_smoke` loads `qwen3vl-act-scales.safetensors` (200 tensors, 4.4 MB) on gfx1151 |
 
 The INT8 kernel is the correctness path for H3 INT8 ConvRot. It is deliberately
 simple; the optimized WMMA/dot4 path replaces it after the end-to-end engine is
