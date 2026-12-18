@@ -62,3 +62,18 @@ target_include_directories(rf_linear_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_
 target_compile_options(rf_linear_smoke PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
 target_link_libraries(rf_linear_smoke PRIVATE rf_linear rf_core rf_backend rf_norm hip::device)
+
+# ---- H3 dense attention (full non-causal MHA + QK norm/RoPE) ----
+set(RF_ATTN_SOURCES ${RF_ENGINE_SRC}/kernels/attn/attn_hip.cpp)
+set_source_files_properties(${RF_ATTN_SOURCES} PROPERTIES LANGUAGE HIP)
+add_library(rf_attn STATIC ${RF_ATTN_SOURCES})
+target_include_directories(rf_attn PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
+target_compile_options(rf_attn PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_attn PUBLIC rf_core hip::device)
+
+add_executable(rf_attn_smoke tests/attn_smoke.hip)
+target_include_directories(rf_attn_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
+target_compile_options(rf_attn_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_attn_smoke PRIVATE rf_attn rf_core hip::device)
