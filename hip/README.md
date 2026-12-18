@@ -14,10 +14,18 @@ tree under `native/` is retained unmodified as the reference implementation.
 
 ```bash
 cmake -S hip -B hip/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=/opt/rocm/core-10.0/lib/llvm/bin/clang++ \
   -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.0/lib/llvm/bin/clang++
 cmake --build hip/build -j
 ./hip/build/rf_smoke
+./hip/build/engine/rf_flash_smoke
+./hip/build/engine/rf_conv_smoke
+./hip/build/engine/rf_linear_smoke
+./hip/build/engine/rf_attn_smoke
 ```
+
+The first complete native H3 Ref2VA render (832x480, 73 frames, synchronized
+32 kHz stereo audio) is documented in [RESULTS.md](RESULTS.md).
 
 Current output:
 
@@ -41,10 +49,13 @@ SMOKE OK
 | `attention_bf16` | wave32 causal GQA online-softmax attention | `rf_ops_smoke`: max_rel 0.0039 |
 | `convrot_quantize_bf16` | H3 INT8 ConvRot: 256-element 2D Walsh-Hadamard (16x16) + one scale per row | `rf_convrot_smoke`: exact code/scale match against CPU |
 | `i8_rowwise_gemm` | rocWMMA INT8 16x16x32 WMMA + per-row scales, bf16 output | `rf_convrot_smoke`: max_rel 0.0033 |
-
-The INT8 kernel is the correctness path for H3 INT8 ConvRot. It is deliberately
-simple; the optimized WMMA/dot4 path replaces it after the end-to-end engine is
-correct.
+| `tela::linear` INT8 ConvRot + BF16 | hipBLAS INT8 GEMM (`HIPBLAS_COMPUTE_32I`) + fused dequant/bias epilogue; BF16 via rocWMMA; seeded stochastic ConvRot rounding for LoRA fold | `rf_linear_smoke`: int8 out_rel 0.00344; real H3 `blocks.0.attn.qkv_proj` max_rel 0.00274; hipBLAS INT8 ≈40 TFLOPS on gfx1151 |
+| H3 DiT dense attention | rocWMMA bf16 flash attention (128 query rows/block, 32-key tiles, online softmax), full non-causal, exact QK RMSNorm + packed bf16 RoPE | `rf_attn_smoke`: max_abs 0.00159; causal reference differs by 1.03; ≈8.4 TFLOPS/layer at 9457 rows / 56 heads |
+| `flash::attend` | HIP flash attention for Qwen3-VL / video VAE: GQA, causal/full, segments, prefix KV, key_bias, QK RMSNorm/RoPE, head_dim 64/72/128 | `rf_flash_smoke`: max_abs ≈0.0019 across all modes, prefix KV exact |
+| conv3d | HIP im2col + hipBLAS GEMM/exact int32 epilogue; FP16 & INT8 ConvRot weight preparation | `rf_conv_smoke`: fp16 max_abs 0.00191, int8_rot max_abs 0.00257 |
+| Video VAE kernels | ported patch/quant kernels, BF16 attention via `flash::attend`, encoder/decoder wired | used in verified end-to-end render |
+| Audio VAE | conv1d/audio_vae kernels + hipBLAS dense GEMM | decoded synchronized 32 kHz stereo AAC in verified render |
+| Full host engine + CLI | all `nn`, `models/h3`, `models/qwen3vl`, `plan`, `lora` fold, `engine`, `apps/tela` compiled as HIP; `rf_cli render` produces MP4 | complete Ref2VA run verified (see RESULTS.md) |
 
 ## Port map
 
@@ -75,27 +86,32 @@ None of these are silently emulated. The AMD path implements the same math with
 gfx1151 instructions or hipBLASLt/rocWMMA, and the engine reports the actual
 backend.
 
-## Remaining for the first generated video + synchronized audio
+## Verified end-to-end render (first native gfx1151 H3 video)
 
-The HIP kernels and core runtime are working and numerically checked, but the
-full H3 pipeline is not yet wired. Remaining work:
+`rf_cli render` completed a real dense INT8 Ref2VA generation using the local
+model stack (DiT, Qwen3-VL 8B INT8 + Plato key, official INT8 video VAE, audio
+VAE, Pika Ref2VA LoRA folded with `:fold`) and produced:
 
-1. **Linear dispatch + fused epilogues**: bind `tela::linear` to `i8_rowwise_gemm`
-   / `convrot_quantize_bf16` / `bf16_gemm_nt`; add fused RMSNorm+ConvRot
-   (`quantize_norm`), SwiGLU GEMM, residual/gate epilogues and LoRA fold/branch.
-2. **Remaining kernels**: conv1d/conv3d, video/audio VAE attention and quant,
-   Qwen3-VL ops, sampler/DWD/upscaler kernels, codec helpers.
-3. **Host model layer**: hipify `src/nn`, `src/models/h3`, `src/models/qwen3vl`,
-   `src/plan`, `src/lora` and `src/engine`; replace the CUDA CUTLASS/`int8.cu`
-   dispatch with the HIP linear path; exclude `_120a`, `w4a4_c`, NVFP4 and the
-   NVIDIA-only Spark/fp4 PTX paths on gfx1151.
-4. **CLI/pipeline**: build `apps/tela`, load `minimax_h3_ref2va_pruned_int8_convrot`
-   + the existing Qwen3-VL / video VAE / audio VAE checkpoints, run one Ref2VA
-   render and check video/audio frame alignment.
+- `832x480`, H.264 High/yuv420p, `24 fps`, `73` frames, `3.041667 s`
+- AAC-LC `32000 Hz` stereo, `3.042 s`, non-silent (RMS `0.1236`, peak `0.7007`)
+- Wall time `4:16.77` (256.5 s); DiT `187.58 s`; VAE decode `62.03 s`; encode `2.46 s`
+- Peak pipeline VRAM `23.71 GiB`; max host RSS `3.53 GB`
+- Recognizable reference character animation with mouth movement during the
+  English dialogue line `<d>[English] Hello there! It is so nice to meet you today!</d>`
 
-No generated video has been produced yet. The existing ComfyUI, Riverfield and
-BlackRiver Workspace installations are untouched; the real checkpoints were
-only mmap-read by `rf_core_smoke`.
+See [RESULTS.md](RESULTS.md) for the exact command, measurements, hashes and
+verification details. The generated MP4 (`.gitignore`d) is kept outside the git
+tree at `/home/zardoz/riverflash-artifacts/riverflash_ref2va_832x480_73f.mp4`.
+
+## Explicitly unsupported on gfx1151 (fail-fast)
+
+These paths are not silently emulated; they throw a clear error if requested:
+Spark routed/listed attention, KV reuse, chunked QKV attention (`--qkv-chunk`),
+runtime `:branch` LoRA adapters (folded LoRA works), INT4/W4A8/NVFP4 DiT and
+video-VAE paths, INT4 calibration/quantisation, DWD head, TAE preview decoder,
+BF16 latent upscaler conv3d, and auxiliary model families (SeedVR2, RelayVSR,
+Ideogram 4.6). Use `--spark off --qkv-chunk off --lora <file>:1.0:fold` and the
+INT8/INT8-ConvRot checkpoints for the verified dense path.
 
 ## Notes
 
