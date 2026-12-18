@@ -35,7 +35,7 @@ SMOKE OK
 | `bf16_gemm` | native gfx1151 WMMA through rocWMMA, 16x16x16 wave32 fragments (A·B) | checked against a float CPU oracle |
 | `bf16_gemm_nt` | A·Wᵀ with weight layout [out,in] and optional bias, bf16 output | checked against a float CPU oracle |
 | `i8_groupwise_gemm` | INT8 per-row/per-column group scales, int32 dot accumulation | checked against an int32 + scale CPU oracle |
-| `rf_core` | hipified upstream core: HIP arena/heap/ring/pinned uploader, safetensors streaming, OS helpers | `rf_core_smoke` loads `qwen3vl-act-scales.safetensors` (200 tensors, 4.4 MB) on gfx1151 |
+| `rf_core` | hipified upstream core: HIP arena/heap/ring/pinned uploader, safetensors streaming, OS helpers | `rf_core_smoke` loads `qwen3vl-act-scales.safetensors` and the real 20.97 GB `minimax_h3_ref2va_pruned_int8_convrot.safetensors` (932 tensors) on gfx1151 |
 | `rmsnorm_bf16` | wave32 warp-reduced RMSNorm | `rf_ops_smoke`: max_rel 0.0039 |
 | `rope_bf16` | in-place rotate-half RoPE | `rf_ops_smoke`: max_rel 0.0038 |
 | `attention_bf16` | wave32 causal GQA online-softmax attention | `rf_ops_smoke`: max_rel 0.0039 |
@@ -74,6 +74,28 @@ in this order:
 None of these are silently emulated. The AMD path implements the same math with
 gfx1151 instructions or hipBLASLt/rocWMMA, and the engine reports the actual
 backend.
+
+## Remaining for the first generated video + synchronized audio
+
+The HIP kernels and core runtime are working and numerically checked, but the
+full H3 pipeline is not yet wired. Remaining work:
+
+1. **Linear dispatch + fused epilogues**: bind `tela::linear` to `i8_rowwise_gemm`
+   / `convrot_quantize_bf16` / `bf16_gemm_nt`; add fused RMSNorm+ConvRot
+   (`quantize_norm`), SwiGLU GEMM, residual/gate epilogues and LoRA fold/branch.
+2. **Remaining kernels**: conv1d/conv3d, video/audio VAE attention and quant,
+   Qwen3-VL ops, sampler/DWD/upscaler kernels, codec helpers.
+3. **Host model layer**: hipify `src/nn`, `src/models/h3`, `src/models/qwen3vl`,
+   `src/plan`, `src/lora` and `src/engine`; replace the CUDA CUTLASS/`int8.cu`
+   dispatch with the HIP linear path; exclude `_120a`, `w4a4_c`, NVFP4 and the
+   NVIDIA-only Spark/fp4 PTX paths on gfx1151.
+4. **CLI/pipeline**: build `apps/tela`, load `minimax_h3_ref2va_pruned_int8_convrot`
+   + the existing Qwen3-VL / video VAE / audio VAE checkpoints, run one Ref2VA
+   render and check video/audio frame alignment.
+
+No generated video has been produced yet. The existing ComfyUI, Riverfield and
+BlackRiver Workspace installations are untouched; the real checkpoints were
+only mmap-read by `rf_core_smoke`.
 
 ## Notes
 
