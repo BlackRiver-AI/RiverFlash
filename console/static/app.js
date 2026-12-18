@@ -320,7 +320,7 @@
     const logs = detail.logs || {};
     const stages = timings.stages || [];
     const stageHtml = stages.length ? `<div class="timings-list">${stages.map((stage) => `<div class="timing-row">
-      <div><div class="timing-label">${esc(stage.label)}</div><div class="muted mono">${esc(stage.key)}${stage.source ? ` · ${esc(stage.source)}` : ""}</div></div>
+      <div><div class="timing-label">${stage.group ? `<span class="pill pill-engine" style="margin-right:6px">${esc(stage.group)}</span>` : ""}${esc(stage.label)}</div><div class="muted mono">${esc(stage.key)}${stage.source ? ` · ${esc(stage.source)}` : ""}</div></div>
       <div class="timing-seconds">${stage.seconds !== null && stage.seconds !== undefined ? fmtSeconds(stage.seconds) : "unavailable"}</div>
     </div>`).join("")}</div>` : `<div class="empty-mini">No stage timings recorded for this backend yet.</div>`;
     const engineCard = `<div class="card"><h3>${detail.job.engine_kind === "relayvsr" ? "RelayVSR timings" : detail.job.engine_kind === "h3-comfyui" ? "ComfyUI timings" : "H3 DWD timings"}</h3>

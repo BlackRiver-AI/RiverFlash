@@ -257,6 +257,31 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(any(event["kind"] == "perf" for event in parsed["events"]))
         self.assertTrue(any(event["kind"] == "engine" for event in parsed["events"]))
 
+    def test_chained_h3_and_relayvsr_timings_are_labelled_separately(self):
+        entry = {
+            "app": "h3-ref2va-riverflash",
+            "values": {"backend": "riverflash"},
+            "receipt": {
+                "profile": "h3-ref2va-dwd2step-spark",
+                "timings": {
+                    "engine_perf_runs": [
+                        {"dit_s": 245.84, "vae_s": 0.95, "enc_s": 6.6, "total_s": 271.51},
+                        {"dit_s": 30.25, "vae_s": 57.08, "enc_s": 0.01, "total_s": 87.87},
+                    ],
+                },
+            },
+        }
+        stages = console.stage_timings(entry, console.classify_job(entry))["stages"]
+        h3 = [stage for stage in stages if stage.get("group") == "H3 DWD"]
+        relay = [stage for stage in stages if stage.get("group") == "RelayVSR"]
+        self.assertEqual(len(h3), 4)
+        self.assertEqual(len(relay), 4)
+        self.assertIn("H3 DWD pi-Flow sampling", {s["label"] for s in h3})
+        self.assertIn("H3 text + reference encode", {s["label"] for s in h3})
+        self.assertIn("RelayVSR DiT 1-step sampling", {s["label"] for s in relay})
+        self.assertIn("RelayVSR Flash VAE decode", {s["label"] for s in relay})
+        self.assertTrue(all(stage.get("engine_kind") in ("h3-dwd", "relayvsr") for stage in stages))
+
     def test_loopback_only_binding(self):
         self.assertEqual(console.loopback_host("localhost"), "127.0.0.1")
         self.assertEqual(console.loopback_host("127.0.0.1"), "127.0.0.1")

@@ -328,9 +328,28 @@ def stage_timings(entry: dict, classification: dict) -> dict:
     receipt = entry.get("receipt") if isinstance(entry.get("receipt"), dict) else {}
     timing_block = receipt.get("timings") if isinstance(receipt.get("timings"), dict) else {}
     perf = timing_block.get("engine_perf") if isinstance(timing_block.get("engine_perf"), dict) else None
+    perf_runs = timing_block.get("engine_perf_runs") if isinstance(timing_block.get("engine_perf_runs"), list) else None
     labels = classification["stage_labels"]
     stages = []
-    if perf:
+    if perf_runs and len(perf_runs) > 1:
+        for index, run in enumerate(perf_runs):
+            if not isinstance(run, dict):
+                continue
+            run_kind = run.get("engine_kind") or ("h3-dwd" if index == 0 else "relayvsr")
+            base_labels = H3_STAGE_LABELS if run_kind == "h3-dwd" else RELAYVSR_STAGE_LABELS if run_kind == "relayvsr" else labels
+            run_labels = {**base_labels, **(run.get("stage_labels") if isinstance(run.get("stage_labels"), dict) else {})}
+            group = "H3 DWD" if run_kind == "h3-dwd" else "RelayVSR" if run_kind == "relayvsr" else str(run_kind)
+            for key in ("enc_s", "dit_s", "vae_s", "total_s"):
+                if key in run and isinstance(run[key], (int, float)):
+                    stages.append({
+                        "key": f"run{index + 1}.{key}",
+                        "group": group,
+                        "engine_kind": run_kind,
+                        "label": run_labels.get(key, key),
+                        "seconds": run[key],
+                        "kind": "engine_perf_run",
+                    })
+    elif perf:
         for key in ("enc_s", "dit_s", "vae_s", "total_s"):
             if key in perf and isinstance(perf[key], (int, float)):
                 stages.append({
