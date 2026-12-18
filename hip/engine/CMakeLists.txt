@@ -20,6 +20,8 @@ file(GLOB_RECURSE RF_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${RF_ENGINE_SRC}/models/common/horizon_basis.cu
   ${RF_ENGINE_SRC}/models/common/spectral_kernels.cu
 )
+# Not ported yet (P1/P2 or pending VAE/TAE/DWD kernel work): keep out of the default build.
+list(FILTER RF_KERNEL_SOURCES EXCLUDE REGEX "models/h3/kernels/(tae|dwd_kernels|video_vae_quant|video_vae_w4a4|video_vae_patch|video_vae_attn)\\.cu$")
 set_source_files_properties(${RF_KERNEL_SOURCES} PROPERTIES LANGUAGE HIP)
 add_library(rf_kernels STATIC ${RF_KERNEL_SOURCES})
 target_include_directories(rf_kernels PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} /opt/rocm/core-10.0/include/hipblaslt)
