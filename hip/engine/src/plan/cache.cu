@@ -309,6 +309,12 @@ void ReblockCache::load_async(int block, int step, std::int32_t* dev_perm, hipSt
   }
 }
 
+void ReblockCache::load_async_capture(int block, std::int32_t* dev_perm, hipStream_t compute) {
+  if (block < 0 || block >= int(cached_step_.size()) || perm_bytes_ == 0 || !pinned_)
+    throw std::runtime_error("reblock_cache: capture load requires a cached permutation slot");
+  CUDA_CHECK(hipMemcpyAsync(dev_perm, slot(block), perm_bytes_, hipMemcpyHostToDevice, compute));
+}
+
 void ReblockCache::sync() const {
   if (copy_) gpu::sync_download(copy_);
 }

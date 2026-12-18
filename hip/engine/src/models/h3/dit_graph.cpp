@@ -184,7 +184,8 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   }
 
   const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};
-  if (!plan::is_dense_step(attention, at0)) return {false, k_off_spark_reblock};
+  if (!plan::is_dense_step(attention, at0) && plan::warmup_steps(attention, steps) != 0)
+    return {false, k_off_spark_reblock};
 
   const int ref_begin = layout.ref_video_begin;
   const int ref_end = std::min(layout.ref_video_end, layout.rows);

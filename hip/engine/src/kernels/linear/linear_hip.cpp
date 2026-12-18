@@ -295,6 +295,16 @@ void multiply(const Coded& x, const Weight& w, __hip_bfloat16* y, hipStream_t st
   if (x.group_size != 0 || w.group_size != 0)
     unsupported("int8 groupwise multiply (ConvRot per-row expected)");
   const int m = x.rows, n = w.rows, k = x.cols;
+  // Large-K, moderate-N ConvRot shapes (attn out_proj / mlp fc2) are faster
+  // with the fused-epilogue tiled rocWMMA int8 kernel on gfx1151; wider-N
+  // shapes keep hipBLAS.
+  if (m >= 128 && (n % 128) == 0 && (k % 64) == 0 && n <= 8192 && k >= 8192) {
+    riverflash::hip::i8_rowwise_gemm(static_cast<const std::int8_t*>(x.codes), x.scale,
+                                     static_cast<const std::int8_t*>(w.codes), w.scale, hb(y), m, n, k, stream,
+                                     hb(w.bias));
+    CUDA_CHECK(hipGetLastError());
+    return;
+  }
   constexpr std::size_t kMaxTemp = std::size_t(256) << 20;
   int chunk = int(kMaxTemp / (std::size_t(n) * sizeof(std::int32_t)));
   if (chunk < 1) chunk = 1;

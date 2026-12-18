@@ -1,11 +1,11 @@
 // RiverFlash HIP Spark exact attention for gfx1151 (RDNA 3.5).
 //
 // Implements the upstream mma_int8 Spark semantics without CUDA/PTX:
-//   * QK int8 dot products (rocWMMA int8 -> int32, exact)
+//   * QK int8 dot products (rocWMMA int8 16x16x32 -> int32, exact)
 //   * uint8 P quantization with log2(255) reference and per-tile rescaling
-//   * PV accumulation of uint8 P times int8 V (bf16 rocWMMA; both integer code
-//     ranges are exactly representable in bf16 and the fp32 accumulator is
-//     exact for the resulting integer sums)
+//   * PV accumulation of unsigned P times int8 V: P'=P-128 fits int8 so native
+//     int8 rocWMMA computes sum(P'*V), then 128*sum(V) restores exact integer
+//     products (masked P=0 keys are stored as -128 so their V cancels too)
 //   * sparse query tiles: selected key tiles + summary groups for unrouted
 //     video keys; dense-suffix query tiles: all key tiles.
 #include "hip/hip_runtime.h"
@@ -52,20 +52,17 @@ constexpr int kWarps = kAttnThreads / 32;
 constexpr float kLog2MaxU8 = 7.99435344f;  // log2(255)
 
 struct Shared {
-  __align__(16) unsigned char region_a[tile * head_dim];  // Q int8 / K int8 / P bf16
+  __align__(16) unsigned char region_a[tile * head_dim];  // Q int8 / K int8 / P int8
   __align__(16) union {
     std::int32_t score[tile][tile];
-    hip_bfloat16 v[head_dim][tile];
+    std::int8_t v[head_dim][tile];
   } region_b;
+  std::int32_t vsum[head_dim];
   float qscale[tile];
   float kscale[tile];
   float koff[tile];
-  float state_m[tile];
   float state_l[tile];
-  float state_c[tile];
   float alpha[tile];
-  float tmp_bmax[tile];
-  unsigned char tmp_has[tile];
   int warp_active[kWarps];
 };
 
@@ -76,14 +73,18 @@ __global__ void __launch_bounds__(kAttnThreads, 2)
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int h = int(blockIdx.y);
-  const int qb = int(blockIdx.x);
+  // Launch dense-suffix query tiles first so the long tail of the grid is
+  // made of the shorter sparse tiles (better load balance on 20 CUs).
+  const int dense_blocks = pm.tiles - pm.sink_first;
+  const int qb = int(blockIdx.x) < dense_blocks ? pm.sink_first + int(blockIdx.x)
+                                                : int(blockIdx.x) - dense_blocks;
   const int qbase = qb * tile;
   const int row_base = warp * 16;
   const int rows = pm.rows;
 
   auto* q_smem = reinterpret_cast<std::int8_t(*)[head_dim]>(sh.region_a);
   auto* k_smem = reinterpret_cast<std::int8_t(*)[head_dim]>(sh.region_a);
-  auto* p_smem = reinterpret_cast<hip_bfloat16(*)[tile]>(sh.region_a);
+  auto* p_smem = reinterpret_cast<std::int8_t(*)[tile]>(sh.region_a);
 
   // Stage the query tile once (clamping padded query rows to the last valid
   // row, matching upstream load_q_frags), then load Q fragments into registers
@@ -102,21 +103,32 @@ __global__ void __launch_bounds__(kAttnThreads, 2)
       const int r = qbase + tid;
       const int idx = r < rows ? r : rows - 1;
       sh.qscale[tid] = pm.q_scale[std::size_t(h) * rows + idx];
-      sh.state_m[tid] = k_neg;
-      sh.state_l[tid] = 0.f;
-      sh.state_c[tid] = k_neg;
     }
   }
   __syncthreads();
 
-  fragment<matrix_a, 16, 16, 16, rocwmma::int8_t, row_major> qf[8];
+  fragment<matrix_a, 16, 16, 32, rocwmma::int8_t, row_major> qf[4];
 #pragma unroll
-  for (int kk = 0; kk < 8; ++kk) load_matrix_sync(qf[kk], &q_smem[warp * 16][kk * 16], head_dim);
+  for (int kk = 0; kk < 4; ++kk) load_matrix_sync(qf[kk], &q_smem[warp * 16][kk * 32], head_dim);
   __syncthreads();  // all warps have loaded qf; region_a may now be reused
 
+  // Softmax state: two lanes per query row (16 rows/warp), keeping running
+  // m/l/c in registers and using one shfl per reduction instead of warp-wide
+  // reductions for each row.
+  const int row_local = lane >> 1;
+  const int part = lane & 1;
+  const int qr = row_base + row_local;
+  const float qsc = sh.qscale[qr] * k_scale_log2;
+  float m_state = k_neg, l_state = 0.f, c_state = k_neg;
   fragment<accumulator, 16, 16, 16, float> o[8];
 #pragma unroll
   for (int n = 0; n < 8; ++n) fill_fragment(o[n], 0.f);
+
+  auto score_of = [&](int qrow, int k, float qs) -> float {
+    const float d = float(sh.region_b.score[qrow][k]);
+    const float sc = qs * sh.kscale[k];
+    return fmaf(d, sc, sh.koff[k]);
+  };
 
   auto stage_k = [&](int kind, int arg, std::uint64_t mask) {
     const int s = tid & (tile - 1);
@@ -165,125 +177,88 @@ __global__ void __launch_bounds__(kAttnThreads, 2)
     } else {
       src = pm.summary_v + ((std::size_t(h) * pm.groups + arg) * head_dim + dim) * tile;
     }
-    hip_bfloat16* dst = sh.region_b.v[dim];
+    std::int8_t* dst = sh.region_b.v[dim];
+    std::int32_t sum = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const uint4 raw = reinterpret_cast<const uint4*>(src)[i];
+      reinterpret_cast<uint4*>(dst)[i] = raw;
       const signed char* bytes = reinterpret_cast<const signed char*>(&raw);
 #pragma unroll
-      for (int j = 0; j < 16; ++j) dst[i * 16 + j] = hip_bfloat16(float(int(bytes[j])));
+      for (int j = 0; j < 16; ++j) sum += int(bytes[j]);
     }
-  };
-
-  auto score_of = [&](int qr, int k, float qsc) -> float {
-    const float d = float(sh.region_b.score[qr][k]);
-    const float sc = qsc * sh.kscale[k];
-    return fmaf(d, sc, sh.koff[k]);
+    sh.vsum[dim] = sum;
   };
 
   auto process_tile = [&](int kind, int arg, std::uint64_t mask, bool guarded) {
     stage_k(kind, arg, mask);
     __syncthreads();
 
-    // QK: 16 query rows x 64 keys per warp (4 N tiles of 16 keys).
+    // QK: 16 query rows x 64 keys per warp (4 N tiles of 16 keys, K=128).
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
-      fragment<accumulator, 16, 16, 16, std::int32_t> acc;
+      fragment<accumulator, 16, 16, 32, std::int32_t> acc;
       fill_fragment(acc, 0);
 #pragma unroll
-      for (int kk = 0; kk < 8; ++kk) {
-        fragment<matrix_b, 16, 16, 16, rocwmma::int8_t, col_major> kf;
-        load_matrix_sync(kf, &k_smem[n * 16][kk * 16], head_dim);
+      for (int kk = 0; kk < 4; ++kk) {
+        fragment<matrix_b, 16, 16, 32, rocwmma::int8_t, col_major> kf;
+        load_matrix_sync(kf, &k_smem[n * 16][kk * 32], head_dim);
         mma_sync(acc, qf[kk], kf, acc);
       }
       store_matrix_sync(&sh.region_b.score[warp * 16][n * 16], acc, tile, mem_row_major);
     }
     __syncthreads();
 
-    bool warp_active = false;
-    // First pass: per-row tile max / has and PV-skip decision.
-    for (int r = 0; r < 16; ++r) {
-      const int qr = row_base + r;
-      const float qsc = sh.qscale[qr] * k_scale_log2;
-      const float m_cur = sh.state_m[qr];
-      // Upstream initializes bmax to m_r - 20 in both paths (also for the
-      // guarded summary path, where has starts false). This bounds per-tile
-      // c_r rescaling to <= 2^20 and avoids overflow on low summary scores.
-      float bmax_lane = m_cur - 20.f;
-      bool has_lane = !guarded;
-      const int k0 = 2 * lane;
+    // Each lane scans 32 keys for its row; the staggered start makes the
+    // per-iteration score/kscale/koff shared reads conflict-free across the
+    // 32 lanes (row 0..15, part 0..1).
+    float bmax_lane = m_state - 20.f;
+    int has_lane = guarded ? 0 : 1;
 #pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int k = k0 + j;
-        if (guarded && (((mask >> k) & 1ull) == 0ull)) continue;
-        const float s = score_of(qr, k, qsc);
-        if (!guarded) {
-          bmax_lane = fmaxf(bmax_lane, s);
-        } else if (s > k_masked) {
-          bmax_lane = fmaxf(bmax_lane, s);
-          has_lane = true;
-        }
+    for (int j = 0; j < 32; ++j) {
+      const int k = part * 32 + ((j + row_local + part * 16) & 31);
+      if (guarded && (((mask >> k) & 1ull) == 0ull)) continue;
+      const float s = score_of(qr, k, qsc);
+      if (!guarded) {
+        bmax_lane = fmaxf(bmax_lane, s);
+      } else if (s > k_masked) {
+        bmax_lane = fmaxf(bmax_lane, s);
+        has_lane = 1;
       }
-      float bmax = bmax_lane;
-      int hi = has_lane ? 1 : 0;
-#pragma unroll
-      for (int off = 16; off; off >>= 1) {
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffULL, bmax, off));
-        hi |= __shfl_xor_sync(0xffffffffULL, hi, off);
-      }
-      const bool has = hi != 0;
-      const bool need = (!guarded || has) && (bmax > m_cur + k_pv_tau);
-      if (lane == 0) {
-        sh.tmp_bmax[qr] = bmax;
-        sh.tmp_has[qr] = has ? 1 : 0;
-      }
-      if (need) warp_active = true;
     }
+    const float bmax_combined = fmaxf(bmax_lane, __shfl_xor_sync(0xffffffffULL, bmax_lane, 1));
+    const int hi = guarded ? (has_lane | __shfl_xor_sync(0xffffffffULL, has_lane, 1)) : 1;
+    const bool has = hi != 0;
+    const bool need = (!guarded || has) && (bmax_combined > m_state + k_pv_tau);
+    const bool warp_active = __any_sync(0xffffffffULL, need ? 1 : 0) != 0;
     if (lane == 0) sh.warp_active[warp] = warp_active ? 1 : 0;
-    __syncwarp();
 
-    // Second pass: quantize P to uint8 (stored as bf16 for rocWMMA), update
-    // running scales and denominator for active warps only.
     if (warp_active) {
-      for (int r = 0; r < 16; ++r) {
-        const int qr = row_base + r;
-        const float qsc = sh.qscale[qr] * k_scale_log2;
-        const float m_cur = sh.state_m[qr];
-        const float l_cur = sh.state_l[qr];
-        const float c_cur = sh.state_c[qr];
-        const bool has = sh.tmp_has[qr] != 0;
-        float bmax = sh.tmp_bmax[qr];
-        if (guarded && !has) bmax = c_cur;
-        const float alpha = exp2f(c_cur - bmax);
-        const float m_new = fmaxf(m_cur, bmax);
-        const float ref = (guarded && !has) ? -3.0e38f : (kLog2MaxU8 - bmax);
-        uint32_t sumq = 0;
-        float qv[2] = {0.f, 0.f};
-        const int k0 = 2 * lane;
+      float bmax = bmax_combined;
+      if (guarded && !has) bmax = c_state;
+      const float alpha = exp2f(c_state - bmax);
+      const float m_new = fmaxf(m_state, bmax);
+      const float ref = (guarded && !has) ? -3.0e38f : (kLog2MaxU8 - bmax);
+      uint32_t sumq = 0;
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const int k = k0 + j;
-          if (guarded && (((mask >> k) & 1ull) == 0ull)) continue;
+      for (int j = 0; j < 32; ++j) {
+        const int k = part * 32 + ((j + row_local + part * 16) & 31);
+        int qi = 0;
+        if (!guarded || (((mask >> k) & 1ull) != 0ull)) {
           const float s = score_of(qr, k, qsc);
           const float e = exp2f(s + ref);
-          int qi = __float2int_rn(e);
+          qi = __float2int_rn(e);
           qi = max(0, min(255, qi));
           sumq += uint32_t(qi);
-          qv[j] = float(qi);
         }
-        const __hip_bfloat162 pair = __floats2bfloat162_rn(qv[0], qv[1]);
-        *reinterpret_cast<std::uint32_t*>(&p_smem[qr][k0]) = *reinterpret_cast<const std::uint32_t*>(&pair);
-        uint32_t li = sumq;
-#pragma unroll
-        for (int off = 16; off; off >>= 1) li += __shfl_xor_sync(0xffffffffULL, li, off);
-        const float l_new = fmaf(l_cur, alpha, float(li));
-        if (lane == 0) {
-          sh.alpha[qr] = alpha;
-          sh.state_m[qr] = m_new;
-          sh.state_c[qr] = bmax;
-          sh.state_l[qr] = l_new;
-        }
+        // Signed P'=P-128 fits int8; invalid/masked keys keep P=0 -> -128.
+        p_smem[qr][k] = static_cast<std::int8_t>(qi - 128);
       }
+      sumq += __shfl_xor_sync(0xffffffffULL, sumq, 1);
+      l_state = fmaf(l_state, alpha, float(sumq));
+      c_state = bmax;
+      m_state = m_new;
+      if (part == 0) sh.alpha[qr] = alpha;
     }
     __syncthreads();  // softmax done; scores no longer needed
 
@@ -303,16 +278,23 @@ __global__ void __launch_bounds__(kAttnThreads, 2)
             const int row = 2 * i + half;
             o[n][i] *= sh.alpha[row_base + row];
           }
+        fragment<matrix_a, 16, 16, 32, rocwmma::int8_t, row_major> pf[2];
 #pragma unroll
-        for (int kc = 0; kc < 4; ++kc) {
-          fragment<matrix_a, 16, 16, 16, hip_bfloat16, row_major> pf;
-          load_matrix_sync(pf, &p_smem[row_base][kc * 16], tile);
+        for (int kc = 0; kc < 2; ++kc)
+          load_matrix_sync(pf[kc], &p_smem[row_base][kc * 32], tile);
 #pragma unroll
-          for (int n = 0; n < 8; ++n) {
-            fragment<matrix_b, 16, 16, 16, hip_bfloat16, col_major> vf;
-            load_matrix_sync(vf, &sh.region_b.v[n * 16][kc * 16], tile);
-            mma_sync(o[n], pf, vf, o[n]);
+        for (int n = 0; n < 8; ++n) {
+          fragment<accumulator, 16, 16, 32, std::int32_t> d;
+          fill_fragment(d, 0);
+#pragma unroll
+          for (int kc = 0; kc < 2; ++kc) {
+            fragment<matrix_b, 16, 16, 32, rocwmma::int8_t, col_major> vf;
+            load_matrix_sync(vf, &sh.region_b.v[n * 16][kc * 32], tile);
+            mma_sync(d, pf[kc], vf, d);
           }
+          const std::int32_t corr = 128 * sh.vsum[n * 16 + col];
+#pragma unroll
+          for (int i = 0; i < 8; ++i) o[n][i] += float(d[i] + corr);
         }
       }
       __syncthreads();
@@ -339,6 +321,9 @@ __global__ void __launch_bounds__(kAttnThreads, 2)
     }
   }
 
+  if (part == 0) sh.state_l[qr] = l_state;
+  __syncwarp();
+
   // Epilogue: write active query rows back to original row/head layout.
   const int half = lane >> 4;
   const int col = lane & 15;
@@ -346,12 +331,12 @@ __global__ void __launch_bounds__(kAttnThreads, 2)
   for (int n = 0; n < 8; ++n) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const int qr = row_base + 2 * i + half;
-      const int qpos = qbase + qr;
+      const int qro = row_base + 2 * i + half;
+      const int qpos = qbase + qro;
       if (qpos >= rows) continue;
       const int e = map_row(qpos, pm.query_permutation, pm.order, rows, pm.video_tokens, h);
       if (e < 0 || e >= pm.queries) continue;
-      const float inv = 1.0f / fmaxf(sh.state_l[qr], 1e-30f);
+      const float inv = 1.0f / fmaxf(sh.state_l[qro], 1e-30f);
       const float y = o[n][i] * inv * pm.v_scale[std::size_t(h) * head_dim + n * 16 + col];
       pm.out[(std::size_t(e) * pm.out_heads + h) * head_dim + n * 16 + col] = __float2bfloat16_rn(y);
     }

@@ -128,15 +128,22 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
   attn::Source src = attn::source(args, rows.active_rows);
   if (rows.reuse == attn::Reuse::load) src.reuse_tail = true;
 
-  if (reblock_cache) reblock_cache->wait_d2h(stream);
+  hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
+  const bool capturing = hipStreamIsCapturing(stream, &capture_status) == hipSuccess &&
+                         capture_status != hipStreamCaptureStatusNone;
+  if (reblock_cache && !capturing) reblock_cache->wait_d2h(stream);
   const int warmup = warmup_steps(settings, at.steps);
   const int spark_idx = at.step - warmup;
   const bool cache_can_reuse = reblock_cache && reblock_cache->can_reuse(at.block, at.step, sparse, heads);
   if (reuse_permutation(settings, at, warmup, cache_can_reuse)) {
-    reblock_cache->load_async(at.block, at.step, key_permutation, stream);
+    if (capturing)
+      reblock_cache->load_async_capture(at.block, key_permutation, stream);
+    else
+      reblock_cache->load_async(at.block, at.step, key_permutation, stream);
   } else {
     attn::reblock(src, domain, nullptr, args.workspace, key_permutation, key_permutation, stream);
-    if (settings.reblock_reuse && reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+    if (!capturing && settings.reblock_reuse && reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 &&
+        at.step + 1 < at.steps)
       reblock_cache->store_async(at.block, at.step, key_permutation, stream);
   }
   if (rows.reuse == attn::Reuse::load)

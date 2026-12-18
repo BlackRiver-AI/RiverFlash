@@ -23,7 +23,7 @@ constexpr int cached_codes_max = 2048;
 __global__ void __launch_bounds__(score_threads)
     score_keys(const std::int8_t* __restrict__ centroid, const float* __restrict__ centroid_scale,
                const std::int8_t* __restrict__ pool_k, const float* __restrict__ pool_scale,
-               std::uint16_t* __restrict__ keys, int tiles, int padded) {
+               std::uint16_t* __restrict__ keys, int tiles, int padded, int sink_first) {
   using namespace rocwmma;
   __shared__ std::int32_t s_out[4][256];
   const int tid = int(threadIdx.x);
@@ -31,7 +31,7 @@ __global__ void __launch_bounds__(score_threads)
   const int h = int(blockIdx.y);
   const int q_base = int(blockIdx.x) * tile;
   const int q0 = q_base + warp * 16;
-  const int q_safe = min(q0, tiles - 1);
+  const int q_safe = min(q0, sink_first - 1);
   const int width = head_dim;
 
   fragment<matrix_a, 16, 16, 32, rocwmma::int8_t, row_major> qa[4];
@@ -59,12 +59,12 @@ __global__ void __launch_bounds__(score_threads)
     }
     store_matrix_sync(s_out[warp], acc, 16, mem_row_major);
     __syncwarp();
-    if (q0 >= tiles) continue;
+    if (q0 >= sink_first) continue;
 #pragma unroll
     for (int idx = lane; idx < 256; idx += 32) {
       const int r = idx >> 4, c = idx & 15;
       const int q = q0 + r, k = kb + c;
-      if (q >= tiles || k >= tiles) continue;
+      if (q >= sink_first || k >= sink_first) continue;
       const float score = static_cast<float>(s_out[warp][idx]) * qsc(r) *
                           pool_scale[std::size_t(h) * padded + k];
       const __half hs = __float2half_rn(score);
@@ -205,9 +205,11 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
 }  // namespace
 
 void route(const Dims& dims, const Buffers& b, hipStream_t stream) {
-  score_keys<<<dim3(div_up(dims.tiles, tile), dims.heads), score_threads, 0, stream>>>(
-      b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.padded);
-  CUDA_CHECK(hipGetLastError());
+  if (dims.sink_first > 0) {
+    score_keys<<<dim3(div_up(dims.sink_first, tile), dims.heads), score_threads, 0, stream>>>(
+        b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.padded, dims.sink_first);
+    CUDA_CHECK(hipGetLastError());
+  }
   select_keys<<<dim3(dims.tiles, dims.heads), select_threads, 0, stream>>>(
       b.keys, b.key_count, b.unrouted, dims.tiles, dims.topk, dims.sink_first);
   CUDA_CHECK(hipGetLastError());

@@ -57,7 +57,7 @@ SMOKE OK
 | `tela::linear` INT8 ConvRot + BF16 | hipBLAS INT8 GEMM (`HIPBLAS_COMPUTE_32I`) + fused dequant/bias epilogue; BF16 via rocWMMA; seeded stochastic ConvRot rounding for LoRA fold | `rf_linear_smoke`: int8 out_rel 0.00344; real H3 `blocks.0.attn.qkv_proj` max_rel 0.00274; hipBLAS INT8 ≈40 TFLOPS on gfx1151 |
 | H3 DiT dense attention | rocWMMA bf16 flash attention (128 query rows/block, 32-key tiles, online softmax), full non-causal, exact QK RMSNorm + packed bf16 RoPE | `rf_attn_smoke`: max_abs 0.00159; causal reference differs by 1.03; ≈8.4 TFLOPS/layer at 9457 rows / 56 heads |
 | H3 pi-H3 1.5 DWD head | native HIP projection/expand/RoPE/QKV-split/unpatchify + rocWMMA indexed window attention (64 query rows/block, 32-key tiles, online softmax); FL2VA base + pi-H3 2/4-step adapter overlay/LoRA fold; 8-layer INT8/BF16 pixel refiner; bypasses video VAE decode | `rf_dwd_smoke`: all 7 kernels match CPU; indexed attention max_abs `0.00195` with tail masking and multi-tile queries; 832x480 73-frame 2-step render verified (see RESULTS.md) |
-| H3 Spark sparse attention | native HIP port of upstream Spark (non-chunked routed path): rocWMMA BF16 reblock factor/projection, FP16 reblock scoring/routing, quantize/summarize kernels, rocWMMA INT8 route score, exact INT8 QK + uint8-P/int8-V PV with summary keys/dense suffix; gfx1151 reports `mma_int8`, FP8/FP4 rejected | `rf_spark_smoke`: reblock factor/project, 8580-token reblock bijection, route large-dim oracle (151 tiles, 3 groups, 5 bitmask words), quantize/summarize oracle, exact sparse/dense oracle max_abs `0.00195`; 832x480 73-frame Spark hybrid render verified (see RESULTS.md) |
+| H3 Spark sparse attention | native HIP port: rocWMMA BF16 reblock, FP16 reblock scoring, quantize/summarize, INT8 route score restricted to sparse tiles, exact INT8 QK + native INT8 WMMA PV (`P-128` exact correction) with register-state 2-lane/row softmax, summary keys/dense suffix; HIP Graph capture of Spark + cached reblock permutations; gfx1151 reports `mma_int8`, FP8/FP4 rejected | `rf_spark_smoke`: reblock factor/project, 8580-token bijection, large-dim route oracle 0 mismatches, quantize/summarize oracle, exact sparse/dense oracle max_abs `0.00195`; 311-frame production Spark hybrid optimized from 520.1 s to 318.4 s wall (see RESULTS.md) |
 | `flash::attend` | HIP flash attention for Qwen3-VL / video VAE: GQA, causal/full, segments, prefix KV, key_bias, QK RMSNorm/RoPE, head_dim 64/72/128 | `rf_flash_smoke`: max_abs ≈0.0019 across all modes, prefix KV exact |
 | conv3d | HIP im2col + hipBLAS GEMM/exact int32 epilogue; FP16 & INT8 ConvRot weight preparation | `rf_conv_smoke`: fp16 max_abs 0.00191, int8_rot max_abs 0.00257 |
 | Video VAE kernels | ported patch/quant kernels, BF16 attention via `flash::attend`, encoder/decoder wired | used in verified end-to-end render |
@@ -182,13 +182,21 @@ pi-H3 1.5 2-step DWD render with Spark sparse attention enabled on both steps
 A production-scale run of the same Spark + FL2VA + Ref2VA + DWD 2-step stack
 was also verified with **4 reference images**, two interacting characters
 (orange fox and lavender-grey raccoon) with alternating spoken dialogue, and
-`--frames 311` (`832x480`, 24 fps, `12.958 s`): wall `8:40.09`, DiT
-`497.06 s`, DWD head path `13.95 s`, peak VRAM `21.87 GiB`, max RSS `1.73 GB`,
-output `1,901,870 bytes`, SHA-256
-`b300ec7d44c8b20284e2fed3b3bb2b90fd123ab1e9732ee78f7107cf720ef59a`; both
-characters present throughout, native audio non-silent (RMS `0.1129`, peak
-`0.8692`), no video VAE decode. See [RESULTS.md](RESULTS.md) for Oracle checks
-and production details.
+`--frames 311` (`832x480`, 24 fps, `12.958 s`). The recovery baseline
+(`recovery-baseline-20261218`, commit `6e47b78`) rendered in `8:40.09` (DiT
+`497.06 s`); profiling showed `spark_exact_kernel` at 66.8% and INT8 hipBLAS
+GEMMs at 26.9% of kernel time. After native INT8 WMMA PV + register-state
+softmax, tiled INT8 ConvRot WMMA for `out_proj`/`fc2`, and HIP Graph support
+for Spark reblock permutation capture, the optimized production run completed
+in **`5:18.43`** (pipeline `317.14 s`, DiT **`296.09 s`**, DWD head path
+`13.35 s`, peak VRAM `21.88 GiB`, max RSS `1.76 GB`, output `1,894,001 bytes`,
+SHA-256
+`01e64ccdc4655d238839a6bb88f2590b7a45a17d44d699c04e3329aece42595b`) with
+`cuda_graph=ON(nodes=5950,replays=1)` — **38.8% faster wall** with unchanged
+resolution/frames/weights/4 refs/Spark top-k 20%, no video VAE decode, both
+characters present, native audio non-silent (RMS `0.1179`, peak `0.9992`).
+The baseline artifact/log are preserved alongside as `*_baseline.mp4`; see
+[RESULTS.md](RESULTS.md) for the profile, Oracle checks and integrity details.
 
 ## Explicitly unsupported on gfx1151 (fail-fast)
 

@@ -4,6 +4,123 @@ Host: AMD Radeon 8060S Graphics (`gfx1151`), 112 GiB visible unified memory,
 ROCm core-10.0 / HIP 7.15 / clang 23 / rocWMMA 2.2.1.
 Date: 2026-12-18.
 
+## Milestone 6: gfx1151 inference performance optimization (recovery baseline -> optimized)
+
+Recovery baseline frozen at tag `recovery-baseline-20261218` (commit `6e47b78`);
+its production artifact remains alongside the optimized one as
+`riverflash_prod_dwd2step_ref2va_spark_4ref_832x480_311f_baseline.mp4`
+(SHA-256 `b300ec7d44c8b20284e2fed3b3bb2b90fd123ab1e9732ee78f7107cf720ef59a`).
+
+### Real production profile (311-frame workload)
+
+Profiled the real 311-frame production render (same 4-ref Spark hybrid
+command) with `rocprofv3 --kernel-trace --summary --stats` (instrumented wall
+505.7 s, DiT 482.8 s). Total traced kernel time 525.77 s across 87 kernel
+variants; top costs:
+
+| Kernel group | Kernel time | Share | Notes |
+|---|---:|---:|---|
+| `spark_exact_kernel` (100 calls) | 351.25 s | 66.81% | avg 3.512 s/call; dominant |
+| hipBLAS INT8 `Cijk_Alik_Bljk_I8II...` (all shapes) | 141.23 s | 26.86% | qkv/fc1 23–28 TFLOP/s; out/fc2 only 14–17 TFLOP/s |
+| `int8_dequant_epilogue_kernel` (5484 calls) | 8.95 s | 1.70% | separate int32→bf16 scale/bias pass |
+| `bf16_gemm_nt` (DWD/VAF) | 5.46 s | 1.04% | |
+| norm / activation / gate / rope kernels | 5.11 s | 0.97% | |
+| `convrot_quantize_kernel` | 3.76 s | 0.72% | |
+| Spark route/reblock/quantize/summarize | 5.25 s | 1.00% | routing itself (`score_keys` 0.09 s, `select_keys` 0.17 s) is <0.1% |
+| DWD kernels (indexed attention + projections) | 2.64 s | 0.50% | |
+| linear misc / LoRA / other | 2.13 s | 0.41% | |
+
+Memory/bandwidth observations: the exact attention kernel repeatedly stages
+8 KB K + 8 KB V per 64-query-tile × key-tile step (plus bf16 conversion of V
+and redundant P fragment loads/barriers), and the out/fc2 INT8 GEMMs were
+compute-starved in hipBLAS while also paying a separate 1.7% dequant epilogue.
+Routing/reblocking are compute-light relative to exact attention.
+
+### Implemented optimizations (highest impact first)
+
+1. **Spark exact attention (`spark/exact.cu`)**:
+   - Replaced BF16 PV with native INT8 rocWMMA PV: signed activation
+     `P' = P - 128` fits int8, `sum(P'*V) + 128*sum(V)` restores exact
+     unsigned-P × signed-V integer sums (masked P=0 keys stored as -128 so
+     their V cancels too); V is staged as int8 (half shared bytes, no bf16
+     conversion) with per-dim tile sums computed during staging.
+   - Preload P fragments once per key tile (2 fragments for K=64) and use
+     16x16x32 fragments for QK/PV, halving fragment-load count.
+   - Softmax rewritten to two lanes per query row with running `m/l/c` in
+     registers: conflict-free staggered 32-key scan per lane, one shuffle per
+     reduction, no per-row shared temp state, guarded-only `has` reduction.
+   - Dense-suffix query tiles launched first to shorten the grid tail.
+2. **INT8 ConvRot WMMA GEMM (`hip/src/gemm_i8_rowwise.hip`, `linear_hip.cpp`)**:
+   - Added a 128x128x64 shared-memory tiled rocWMMA INT8 kernel with 8 warps
+     (64x32 warp tile), supertile block swizzle for L2 reuse, and fused
+     per-row/per-column scale + bias BF16 epilogue.
+   - Dispatched for large-K/moderate-N ConvRot shapes (`out_proj`, `fc2`),
+     where it measured ~16–21% faster than hipBLAS + epilogue (e.g. out:
+     464 ms vs 588 ms; fc2: 284 ms vs 342 ms for M=38000); wide-N `qkv`/`fc1`
+     keep hipBLAS (28/25 vs 24 TFLOP/s). Verified exact against CPU reference
+     on sampled elements (`maxdiff=0`).
+3. **Spark route scoring (`spark/route.cu`)**:
+   - `score_keys` now computes only the sparse `sink_first × sink_first` video
+     tile block instead of all query/key tiles; route oracle remains 0
+     mismatches. (Profiling showed routing is <1% total, so no deeper route
+     rewrite.)
+4. **HIP Graph support for Spark reblock (`dit_graph.cpp`, `plan/spark.cpp`,
+   `plan/cache.*`)**:
+   - Removed the unconditional Spark graph exclusion for the warmup-0 Spark
+     path; added capture-safe `ReblockCache::load_async_capture` (direct
+     captured H2D memcpy from the cached pinned permutation slot, no copy-stream
+     events), skipped `wait_d2h` during capture, and capture reblock kernels
+     when no cached permutation is reusable.
+   - Production log: `cuda_graph captured nodes=5950 rows=40756`,
+     `cuda_graph=ON(nodes=5950,replays=1)`. On the 73-frame 4-ref Spark render,
+     graph-on and graph-off outputs were bitwise identical (mean abs diff 0).
+
+### Production validation (same 311-frame 4-ref Spark command)
+
+Command: identical to Milestone 5 (FL2VA DiT + 4 pair-composition references +
+pi-H3 1.5 2-step DWD + Spark top-k 20% + pi-Flow 2-step + native audio +
+`--frames 311`); no change to resolution, frame count, weights, reference count
+or Spark fidelity.
+
+| Metric | Baseline (`6e47b78`) | Optimized | Change |
+|---|---:|---:|---:|
+| Wall clock (`/usr/bin/time`) | `8:40.09` (520.09 s) | `5:18.43` (318.43 s) | **-38.8%** |
+| Pipeline total | 518.83 s | 317.14 s | -38.9% |
+| DiT 2-step sampling | 497.06 s | 296.09 s | -40.4% |
+| DWD head load + decode + readback | 13.95 s | 13.35 s | |
+| Encode / audio decode | 1.41 s / 1.19 s | 1.40 s / 1.14 s | |
+| Peak pipeline VRAM | 21.87 GiB | 21.88 GiB | +0.01 GiB |
+| Max host RSS | 1.73 GiB | 1.76 GiB | +0.03 GiB |
+| Output size | 1,901,870 bytes | 1,894,001 bytes | |
+| Output SHA-256 | `b300ec7d...` | `01e64ccd...` | |
+
+Optimized artifact:
+`/home/zardoz/riverflash-artifacts/riverflash_prod_dwd2step_ref2va_spark_4ref_832x480_311f.mp4`
+SHA-256 `01e64ccdc4655d238839a6bb88f2590b7a45a17d44d699c04e3329aece42595b`.
+
+Output integrity:
+- Video: H.264 High `yuv420p`, `832x480`, `24/1` fps, `311` decoded frames,
+  duration `12.958333 s`, stream `957,337 bps`; container
+  `1,894,001 bytes` (`1,169,286 bps`).
+- Audio: AAC-LC `32000 Hz` stereo, stream `12.950 s` / container `12.958 s`,
+  `202,225 bps`; decoded PCM 829,440 samples `12.96 s`, peak `0.9992`, RMS
+  `0.11788`, 0 clipped samples (`>=1.0`); `volumedetect` mean `-18.6 dB`,
+  max `-0.0 dB`; per-second RMS `0.059–0.172` (non-silent all 13 s).
+- Log: `dwd_adapter conditioning=ref2va refs=4 dit=checkpoint
+  video_vae_encoder=used video_vae_decoder=bypass`, `attention Spark fidelity |
+  top-k 20 % | 0 dense steps`, `int8.base.mma_int8.mma_int8`, `decode
+  dwd_head: SolH3DWDHead`; no video VAE decoder.
+- Frames inspected (0, 104, 208, 310 + full-motion scan): both characters present
+  on matching sides, clean flat-vector identities and alternating speech/paw
+  motion; no blank/corrupt frames or black blocks (`max 8` black pixels/frame,
+  eyes); brightness `82.97–86.02`; mean adjacent-frame pixel diff `1.426`, max
+  per-frame mean `7.279`. New vs baseline frame mean abs diff `6.82/255` (same
+  composition/quality; small rounding-driven motion drift after 2 steps).
+- All smoke suites pass after the changes (`rf_spark_smoke` exact oracle
+  `max_abs 0.00195`, large-dim route `0` mismatches, quantize/summarize oracle
+  exact; `rf_linear_smoke`, `rf_convrot_smoke`, `rf_attn_smoke`, `rf_dwd_smoke`,
+  `rf_flash_smoke`, `rf_conv_smoke`, `rf_smoke`, `rf_ops_smoke`, `rf_core_smoke`).
+
 ## Milestone 5: production-scale multi-reference Spark render (4 refs, 311 frames, 13 s)
 
 Production-length validation of the verified Spark + FL2VA + Ref2VA + pi-H3

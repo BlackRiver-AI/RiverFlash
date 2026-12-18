@@ -435,7 +435,10 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 
 void finish(const Settings&, const Position&, const attn::Plan&, Resources& resources, void*, __hip_bfloat16*,
             hipStream_t stream) {
-  if (resources.reblock_cache) resources.reblock_cache->wait_d2h(stream);
+  hipStreamCaptureStatus capture_status = hipStreamCaptureStatusNone;
+  const bool capturing = hipStreamIsCapturing(stream, &capture_status) == hipSuccess &&
+                         capture_status != hipStreamCaptureStatusNone;
+  if (resources.reblock_cache && !capturing) resources.reblock_cache->wait_d2h(stream);
 }
 
 CudaGraph parse_cuda_graph(std::string_view key, std::string_view value) {

@@ -81,6 +81,9 @@ class ReblockCache {
   bool can_reuse(int block, int step, int sparse, int heads) const;
   void store_async(int block, int step, const std::int32_t* dev_perm, hipStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, hipStream_t compute);
+  // Capture-safe variant for HIP graph capture: direct H2D memcpy from the
+  // cached pinned host slot on the capturing stream (no copy-stream events).
+  void load_async_capture(int block, std::int32_t* dev_perm, hipStream_t compute);
   std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
   void sync() const;
   void release() noexcept;
