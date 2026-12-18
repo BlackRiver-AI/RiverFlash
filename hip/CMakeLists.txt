@@ -58,3 +58,12 @@ add_executable(rf_ops_smoke
 target_include_directories(rf_ops_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(rf_ops_smoke PRIVATE hip::device)
 target_compile_options(rf_ops_smoke PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument>)
+
+add_executable(rf_convrot_smoke
+  tests/convrot_smoke.hip
+  src/convrot.hip
+  src/gemm_i8_rowwise.hip
+)
+target_include_directories(rf_convrot_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${ROCWMMA_INCLUDE})
+target_link_libraries(rf_convrot_smoke PRIVATE hip::device)
+target_compile_options(rf_convrot_smoke PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument>)

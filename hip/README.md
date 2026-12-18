@@ -38,6 +38,8 @@ SMOKE OK
 | `rmsnorm_bf16` | wave32 warp-reduced RMSNorm | `rf_ops_smoke`: max_rel 0.0039 |
 | `rope_bf16` | in-place rotate-half RoPE | `rf_ops_smoke`: max_rel 0.0038 |
 | `attention_bf16` | wave32 causal GQA online-softmax attention | `rf_ops_smoke`: max_rel 0.0039 |
+| `convrot_quantize_bf16` | H3 INT8 ConvRot: 256-element 2D Walsh-Hadamard (16x16) + one scale per row | `rf_convrot_smoke`: exact code/scale match against CPU |
+| `i8_rowwise_gemm` | rocWMMA INT8 16x16x32 WMMA + per-row scales, bf16 output | `rf_convrot_smoke`: max_rel 0.0033 |
 
 The INT8 kernel is the correctness path for H3 INT8 ConvRot. It is deliberately
 simple; the optimized WMMA/dot4 path replaces it after the end-to-end engine is

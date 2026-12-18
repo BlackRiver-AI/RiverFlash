@@ -23,6 +23,18 @@ void i8_groupwise_gemm(const std::int8_t* a, const float* a_scale,
                        float* c, int m, int n, int k, int group,
                        hipStream_t stream = nullptr);
 
+// Per-row scaled INT8 GEMM: A[M,K] int8 + a_scale[M], B[N,K] int8 + b_scale[N],
+// C[M,N] bf16. B is the transposed weight matrix (same layout as H3 checkpoints).
+void i8_rowwise_gemm(const std::int8_t* a, const float* a_scale,
+                     const std::int8_t* b, const float* b_scale,
+                     hip_bfloat16* c, int m, int n, int k,
+                     hipStream_t stream = nullptr);
+
+// ConvRot INT8 activation quantization: 256-element 2D Walsh-Hadamard per group,
+// one absmax scale per row. Requires cols % 256 == 0.
+void convrot_quantize_bf16(const hip_bfloat16* x, std::int8_t* codes, float* scale,
+                           int rows, int cols, hipStream_t stream = nullptr);
+
 // RMSNorm: y[r,i] = x[r,i] * w[i] / sqrt(mean(x[r,:]^2) + eps).
 void rmsnorm_bf16(const hip_bfloat16* x, const hip_bfloat16* w, hip_bfloat16* y,
                   int rows, int cols, float eps, hipStream_t stream = nullptr);
