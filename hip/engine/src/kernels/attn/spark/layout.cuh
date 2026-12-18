@@ -1,12 +1,13 @@
 #include "hip/hip_runtime.h"
 #pragma once
 
-#include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/rows.cuh"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
+
+#include <hip/hip_fp8.h>
 
 #include <cstdint>
 
@@ -38,29 +39,21 @@ __device__ __forceinline__ uint32_t pack_clamped_s8x4(float a, float b, float c,
   return qa | (qb << 8) | (qc << 16) | (qd << 24);
 }
 
+__device__ __forceinline__ std::uint8_t f32_to_e4m3(float x) {
+  return static_cast<std::uint8_t>(__hip_cvt_float_to_fp8(x, __HIP_SATFINITE, __HIP_E4M3_FNUZ));
+}
+
 __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr float s = k_fp8_v_max / 127.0f;
-  return ptx::pack_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s,
-                        float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s,
-                        float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * s,
-                        float(static_cast<std::int8_t>(w >> 24)) * s);
-#else
-  (void)w;
-  __trap();
-  return 0;
-#endif
+  return uint32_t(f32_to_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s)) |
+         (uint32_t(f32_to_e4m3(float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s)) << 8) |
+         (uint32_t(f32_to_e4m3(float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * s)) << 16) |
+         (uint32_t(f32_to_e4m3(float(static_cast<std::int8_t>(w >> 24)) * s)) << 24);
 }
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr float s = k_fp8_v_max / 127.0f;
-  return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
-#else
-  (void)q;
-  __trap();
-  return 0;
-#endif
+  return static_cast<std::int8_t>(f32_to_e4m3(float(q) * s));
 }
 
 __device__ __forceinline__ int map_row(int t, const std::int32_t* permutation, const std::int32_t* order, int rows,
@@ -78,39 +71,6 @@ __device__ __forceinline__ float max_of_block(float x, float* scratch) {
   const float out = fmaxf(fmaxf(scratch[0], scratch[1]), fmaxf(scratch[2], scratch[3]));
   __syncthreads();
   return out;
-}
-
-constexpr int k_chunks = head_dim / 32;
-constexpr int k_score_tiles = tile / 8;
-constexpr int k_row = head_dim;
-
-__device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_t (&qa)[k_chunks][4], int g, int qd,
-                                        std::int32_t (&s_acc)[k_score_tiles][4]) {
-#pragma unroll
-  for (int nt = 0; nt < k_score_tiles; ++nt) {
-    s_acc[nt][0] = 0, s_acc[nt][1] = 0, s_acc[nt][2] = 0, s_acc[nt][3] = 0;
-    const int r = nt * 8 + g;
-    const std::int8_t* krow = k_tile + r * k_row + ((qd & 1) << 3);
-    const int swizzle = swizzle_k(r), high = qd >> 1;
-#pragma unroll
-    for (int kc = 0; kc < k_chunks; ++kc) {
-      const uint2 kb = *reinterpret_cast<const uint2*>(krow + (((kc * 2 + high) ^ swizzle) << 4));
-      ptx::mma_s8_sat(s_acc[nt], qa[kc], kb.x, kb.y);
-    }
-  }
-}
-
-__device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
-#else
-  *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
-#endif
-}
-__device__ __forceinline__ void commit_copies() { tela::kernels::cp_async_commit(); }
-template <int N>
-__device__ __forceinline__ void wait_copies() {
-  tela::kernels::cp_async_wait<N>();
 }
 
 struct SummaryScratch {

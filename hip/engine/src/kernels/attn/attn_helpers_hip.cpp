@@ -1,6 +1,7 @@
-// Host-side attention helpers and explicit fail-fast stubs for the Spark /
-// KV-reuse / chunked-QKV paths that are not ported to gfx1151 yet. The H3
-// dense attention implementation lives in kernels/attn/attn_hip.cpp.
+// Host-side attention helpers and explicit fail-fast stubs for the KV-reuse /
+// chunked-QKV paths that are not ported to gfx1151 yet. Dense attention and
+// full (non-chunked) Spark routed attention live in kernels/attn/attn_hip.cpp
+// and kernels/attn/spark/.
 #include "hip/hip_runtime.h"
 #include "kernels/attn/chunked.h"
 #include "kernels/attn/phases.h"
@@ -122,22 +123,5 @@ void spark_finish_and_run(const SparkCtx&, __hip_bfloat16*, hipStream_t, int) {
 }
 
 }  // namespace chunked
-
-std::size_t spark_bytes(int, int) { no("Spark attention (spark_bytes)"); }
-
-std::vector<std::int32_t> hilbert_samples(std::array<int, 3>) { no("Spark hilbert_samples"); }
-
-std::size_t reblock_bytes(int, int) { no("Spark reblock_bytes"); }
-
-void fit_factor(const Source&, const Domain&, __hip_bfloat16*, hipStream_t) { no("Spark fit_factor"); }
-
-void reblock(const Source&, const Domain&, const __hip_bfloat16*, void*, std::int32_t*, std::int32_t*, hipStream_t) {
-  no("Spark reblock");
-}
-
-void reblock_chunked(const __hip_bfloat16*, const std::int8_t*, const float*, const Domain&, void*, std::int32_t*,
-                     hipStream_t) {
-  no("Spark reblock_chunked");
-}
 
 }  // namespace tela::attn

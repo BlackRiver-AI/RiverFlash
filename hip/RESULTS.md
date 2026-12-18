@@ -4,6 +4,120 @@ Host: AMD Radeon 8060S Graphics (`gfx1151`), 112 GiB visible unified memory,
 ROCm core-10.0 / HIP 7.15 / clang 23 / rocWMMA 2.2.1.
 Date: 2026-12-18.
 
+## Milestone 4: Spark sparse attention port for gfx1151 (RDNA 3.5)
+
+Full non-chunked Spark routed attention is now native HIP on gfx1151:
+- reblock factor fitting + K projection (`reblock_project.cu`) via rocWMMA BF16;
+- reblock scoring/routing via rocWMMA FP16 (`reblock.cu`);
+- Q/K/V quantization and KV summarization (`quantize.cu`, `summarize.cu`);
+- route scoring (`score_keys`) via rocWMMA INT8 and key selection (`route.cu`);
+- exact sparse/dense attention (`exact.cu`) implementing upstream `mma_int8`
+  semantics: INT8 QK rocWMMA dot products, uint8 P quantization with
+  `log2(255)` reference and per-tile rescaling / PV skip (`pv_tau=-11`),
+  uint8-P x int8-V PV (exactly representable in bf16 rocWMMA with fp32
+  accumulation), summary groups for unrouted video key tiles and exact
+  dense-suffix key handling;
+- gfx1151 reports no CUDA FP8/FP4 tensor-core support: the profile selects
+  `int8.base.mma_int8.mma_int8` and explicit `attn=fp8`/`fp4` requests fail
+  loudly instead of silently falling back. Spark FP8/FP4 paths are rejected.
+
+### Command
+
+Same verified hybrid FL2VA + Ref2VA conditioning + pi-H3 1.5 2-step DWD stack
+as Milestone 3, with Spark enabled for both steps (the default
+`--spark-min-rows=12288` is above this layout's 9601 rows, so the threshold is
+lowered explicitly and `--spark-warmup 0` selects Spark on both steps):
+
+```bash
+TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
+/usr/bin/time -v ./hip/build/engine/rf_cli render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
+  --lora none \
+  --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
+  --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
+  --ref ref_character.png \
+  --size 832x480 --frames 73 --audio generate --seed 42 \
+  --prompt @prompt.txt --preview off \
+  --spark on --spark-min-rows 4096 --spark-warmup 0 --qkv-chunk off \
+  -o riverflash_dwd2step_ref2va_spark_832x480_73f.mp4
+```
+
+Log evidence:
+- `gpu ... | int8.base.mma_int8.mma_int8` (no emulated FP8 path).
+- `attention Spark fidelity | top-k 20 % | 0 dense steps` (both pi-Flow steps
+  routed through Spark; no dense fallback).
+- FL2VA DiT retained (`weights minimax_h3_fl2va_pruned_int8_convrot | 19.5 GiB
+  resident (50/50)`), `dwd_adapter conditioning=ref2va refs=1
+  dit=checkpoint video_vae_encoder=used video_vae_decoder=bypass`, DWD head
+  decode `SolH3DWDHead`, no video VAE decoder load/decode.
+- `cuda_graph=OFF(spark_reblock)` is the upstream intentional Spark reblock
+  graph-exclusion marker, not a fallback.
+- Spark route/exact plan used `tiles=151`, `sparse_rows=8580` video tokens
+  (`sink_first=134`), 56 heads, top-k 27 video tiles per sparse query tile
+  plus all dense-suffix key tiles and summary groups for unrouted tiles.
+
+### Measured execution
+
+| Metric | Value |
+|---|---|
+| Wall clock (`/usr/bin/time`) | `59.26 s` (`0:59.26`) |
+| Pipeline total | `58.74 s` |
+| DiT 2-step sampling | `49.43 s` (vs `62.49 s` dense hybrid; ~21% faster) |
+| DWD head load + decode + latent readback (`sample_ms - DiT`) | `3.70 s` (`53.132 - 49.43 s`) |
+| Reference sheet encode (video VAE encoder) | `0.38 s` (`sheet_ms=378.9`; total encode `0.42 s`) |
+| Audio VAE decode (`decode_ms`) | `0.23 s` |
+| Peak pipeline VRAM | `21.44 GiB` (`21469 MiB`) |
+| Max resident host RSS | `1,410,296 kB` (1.41 GB) |
+| Final output size | `433,870 bytes` |
+| Output SHA-256 | `af211171cc90f1e51febe078098746c5ec9155af52d17317712d538f7c761823` |
+
+### Output verification
+
+`ffprobe` / `ffmpeg` checks:
+- Video: `h264` High, `yuv420p`, `832x480`, `24/1` fps, `73` decoded frames,
+  duration `3.041667 s`, `923,622 bps`, container size `433,870 bytes`.
+- Audio: `aac` LC, `32000 Hz`, stereo, `3.042000 s`, `200,121 bps`;
+  decoded PCM peak `0.5278`, RMS `0.08411`; `volumedetect` mean `-21.5 dB`,
+  max `-5.6 dB`.
+- A/V sync: video `3.0417 s`, audio `3.0420 s`, container `3.042 s`.
+- All 73 frames extracted and inspected: flat-vector orange fox character with
+  dark outline, pink inner ears, cream muzzle and dark blue-to-purple
+  background; waving paw and speaking mouth animation; clean edges, no
+  blank/corrupt frames, no black blocks or DWD seams. Black-pixel counts match
+  the dense hybrid (only the fox's dark eyes: max 4 black pixels/frame vs dense
+  max 5). Mean adjacent-frame pixel difference `1.66` (max per-frame mean
+  `6.96`). The Spark output differs from the dense hybrid render by mean
+  absolute pixel error `5.60/255` (top-k 20% approximation), while matching its
+  CPU Spark oracle to `max_abs=0.00195` bf16.
+
+### Spark kernel verification (`rf_spark_smoke`)
+
+- `reblock factor/project`: factor max diff `0.00168`, kp max diff
+  `0.00781` (1 bf16 ulp on ~1-scale values), norms max rel `1.17e-6`.
+- `reblock` permutations: bijective for 1088 tokens x 2 heads and 8580 tokens
+  x 2 heads; two-cluster synthetic routing separates clusters in 1 transition.
+- `route` large dims (`rows=9601`, `video=8580`, `tiles=151`, `sink_first=134`,
+  `topk=27`, `words=5`, `groups=3`): `0` mismatches vs CPU scoring/selection
+  and `0` invalid key ids; small-dim oracle also `0` mismatches.
+- `quantize/summarize` on qkv path: vscale_rel `0`, anchor_diff `1.4e-5`,
+  kmean_diff `2.6e-5`, qscale_rel `0`, qcode max `0`, kscale_rel `0`,
+  kcode max `0`, poolscale_rel `5.3e-7`, poolcode max `0`, summary scale rel
+  `0`, slm diff `4.8e-7`, summary K/V code max diff `0`.
+- exact sparse/dense attention vs CPU oracle implementing upstream mma_int8
+  semantics (including summary groups, masked/unrouted keys, dense suffix,
+  partial tail tiles, non-identity layout order): `max_abs=0.00195`,
+  `max_rel=0.00407`.
+- `run_spark_ordered` full dispatch vs manual quantize/summarize/route/exact
+  pipeline: `0` difference.
+- Existing dense smoke binaries (`rf_smoke`, `rf_ops_smoke`,
+  `rf_convrot_smoke`, `rf_core_smoke`, `rf_flash_smoke`, `rf_conv_smoke`,
+  `rf_linear_smoke`, `rf_attn_smoke`, `rf_dwd_smoke`) all still pass; dense
+  hybrid re-render reproduced the exact previous SHA-256.
+
 ## Milestone 3: hybrid FL2VA DiT + true Ref2VA conditioning + pi-H3 1.5 DWD 2-step
 
 This run retains the FL2VA DiT checkpoint and supplies real H3 Ref2VA
@@ -246,6 +360,9 @@ Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
   `blocks.0.attn.qkv_proj.weight` `[21504,5376]` M=1 max_rel `0.00274`.
 - `rf_attn_smoke`: H3 dense full non-causal attention max_abs `0.00159`,
   max_rel `0.574`; difference vs a causal reference `1.03` proving non-causal.
+- `rf_spark_smoke`: Spark reblock factor/project, permutation bijection,
+  route oracle, quantize/summarize oracle and exact sparse/dense attention
+  oracle all pass; see Milestone 4 above.
 - `rf_dwd_smoke`: all 7 DWD kernels match CPU; indexed window attention
   max_abs `0.00195`; see Milestone 2 above.
 - Benchmarks on gfx1151: hipBLAS INT8 GEMM ~`40 TFLOPS`; rocWMMA H3 attention
@@ -253,6 +370,9 @@ Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
 
 ## Unsupported paths in this milestone
 
-Fail loudly: Spark attention, KV reuse, chunked QKV, runtime `:branch` LoRA,
-INT4/W4A8/NVFP4 paths, INT4 calibration, TAE preview, BF16 latent upscaler
-conv3d, and non-H3 model families.
+Fail loudly: Spark listed key tiles and the chunked-QKV Spark path (full
+non-chunked Spark routed attention is verified), KV reuse, chunked QKV,
+runtime `:branch` LoRA, INT4/W4A8/NVFP4 paths, INT4 calibration, TAE preview,
+BF16 latent upscaler conv3d, and non-H3 model families. Explicit FP8/FP4
+attention requests are rejected on gfx1151; the profile reports
+`mma_int8`/`mma_int8` and never silently emulates FP8/FP4.

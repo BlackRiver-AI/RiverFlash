@@ -3,8 +3,10 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/launch.cuh"
 #include "kernels/attn/rows.cuh"
+
+#include <rocwmma.hpp>
 
 #include <algorithm>
 #include <array>
@@ -163,87 +165,76 @@ __global__ void __launch_bounds__(k_gram_threads)
 }
 
 template <bool from_int8>
-__global__ void __launch_bounds__(k_project_threads, 2)
+__global__ void __launch_bounds__(256)
     project_kernel(const Source src, const std::int8_t* k_int8, const float* k_scale, const Domain domain,
                    const __hip_bfloat16* factor, __hip_bfloat16* kp, float* norms, int h0) {
-  extern __shared__ __align__(16) unsigned char raw[];
-  using TriBlock = __hip_bfloat16[16 * 16];
-  using Row = __hip_bfloat16[head_dim + k_project_pad];
-  TriBlock* l_tri = reinterpret_cast<TriBlock*>(raw);
-  Row* a = reinterpret_cast<Row*>(l_tri + k_project_tri_blocks);
-  const int h = h0 + blockIdx.x, tile_blk = blockIdx.y;
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = domain.video_tokens;
-  const uint4* source = reinterpret_cast<const uint4*>(factor + std::size_t(h) * head_dim * head_dim);
-  for (int index = threadIdx.x; index < head_dim * head_dim / 8; index += k_project_threads) {
-    const int row = index >> 4, col8 = index & 15;
-    const int ks = row >> 4, pair = col8 >> 1;
-    if (pair <= ks) {
-      const int blk = (ks * (ks + 1)) / 2 + pair;
-      *reinterpret_cast<uint4*>(&l_tri[blk][(row & 15) * 16 + (col8 & 1) * 8]) = source[index];
+  using namespace rocwmma;
+  __shared__ __align__(16) hip_bfloat16 smem_a[16][head_dim];
+  __shared__ __align__(16) float smem_out[8][16][16];
+  const int h = h0 + int(blockIdx.x);
+  const int first = int(blockIdx.y) * 16;
+  const int n = domain.video_tokens;
+  const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+
+  for (int r = warp; r < 16; r += 8) {
+    const int t = first + r;
+    float x[4] = {0.f, 0.f, 0.f, 0.f};
+    if (t < n) {
+      const int e = domain.rows[t];
+      if constexpr (from_int8) {
+        const uint32_t w = *reinterpret_cast<const uint32_t*>(
+            k_int8 + (std::size_t(e) * domain.heads + h) * head_dim + 4 * lane);
+        const float sc = k_scale[std::size_t(e) * domain.heads + h];
+        x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
+        x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
+        x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
+        x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
+      } else {
+        load_head_row(src.k, src.k_norm, src, e, h, lane, x);
+      }
     }
+    const __hip_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]);
+    const __hip_bfloat162 hi = __floats2bfloat162_rn(x[2], x[3]);
+    *reinterpret_cast<uint2*>(&smem_a[r][4 * lane]) =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
   }
   __syncthreads();
-  const int g = lane >> 2, t = lane & 3;
-  for (int chunk = 0; chunk < k_project_chunks; ++chunk) {
-    const int base_row = (tile_blk * k_project_chunks + chunk) * k_project_rows;
-    if (base_row >= n) break;
-    const int first = base_row + warp * 16;
-    for (int r = 0; r < 16; ++r) {
-      float x[4] = {0.f, 0.f, 0.f, 0.f};
-      if (first + r < n) {
-        const int e = domain.rows[first + r];
-        if constexpr (from_int8) {
-          const uint32_t w = *reinterpret_cast<const uint32_t*>(k_int8 + (std::size_t(e) * domain.heads + h) * head_dim + 4 * lane);
-          const float sc = k_scale[std::size_t(e) * domain.heads + h];
-          x[0] = float(static_cast<std::int8_t>(w & 0xffu)) * sc;
-          x[1] = float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * sc;
-          x[2] = float(static_cast<std::int8_t>((w >> 16) & 0xffu)) * sc;
-          x[3] = float(static_cast<std::int8_t>(w >> 24)) * sc;
-        } else {
-          load_head_row(src.k, src.k_norm, src, e, h, lane, x);
-        }
-      }
-      const __hip_bfloat162 lo = __floats2bfloat162_rn(x[0], x[1]), hi = __floats2bfloat162_rn(x[2], x[3]);
-      *reinterpret_cast<uint2*>(&a[warp * 16 + r][4 * lane]) =
-          make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
-    }
-    __syncwarp();
-    float c[16][4] = {};
-    for (int ks = 0; ks < head_dim / 16; ++ks) {
-      std::uint32_t af[4];
-      ptx::ldsm4(af, ptx::to_smem(&a[warp * 16 + (lane & 7) + ((lane >> 3) & 1) * 8][ks * 16 + (lane >> 4) * 8]));
-      const int blk_base = (ks * (ks + 1)) / 2;
+
+  const hip_bfloat16* fbase = reinterpret_cast<const hip_bfloat16*>(factor) + std::size_t(h) * head_dim * head_dim;
+  fragment<accumulator, 16, 16, 16, float> c;
+  fill_fragment(c, 0.f);
 #pragma unroll
-      for (int pair = 0; pair <= ks; ++pair) {
-        std::uint32_t bf[4];
-        ptx::ldsm4_t(bf, ptx::to_smem(&l_tri[blk_base + pair][((lane & 7) + ((lane >> 3) & 1) * 8) * 16 + (lane >> 4) * 8]));
-        ptx::mma_bf16(c[2 * pair], af, bf[0], bf[1]);
-        ptx::mma_bf16(c[2 * pair + 1], af, bf[2], bf[3]);
-      }
-    }
-    __syncwarp();
-    float top = 0.f, bottom = 0.f;
+  for (int kk = 0; kk < 8; ++kk) {
+    fragment<matrix_a, 16, 16, 16, hip_bfloat16, row_major> fa;
+    load_matrix_sync(fa, &smem_a[0][kk * 16], head_dim);
+    fragment<matrix_b, 16, 16, 16, hip_bfloat16, row_major> fb;
+    load_matrix_sync(fb, fbase + std::size_t(kk * 16) * head_dim + warp * 16, head_dim);
+    mma_sync(c, fa, fb, c);
+  }
+  store_matrix_sync(&smem_out[warp][0][0], c, 16, mem_row_major);
+  __syncthreads();
+
+  for (int idx = tid; idx < 16 * head_dim; idx += 256) {
+    const int r = idx / head_dim, col = idx % head_dim;
+    const int t = first + r;
+    if (t >= n) continue;
+    const float v = smem_out[col >> 4][r][col & 15];
+    kp[(std::size_t(h) * n + t) * head_dim + col] = __float2bfloat16_rn(v);
+  }
+  for (int rr = 0; rr < 2; ++rr) {
+    const int r = warp + rr * 8;
+    const int t = first + r;
+    if (t >= n) continue;
+    float sum = 0.f;
 #pragma unroll
-    for (int tile_i = 0; tile_i < 16; ++tile_i) {
-      const __hip_bfloat162 up = __floats2bfloat162_rn(c[tile_i][0], c[tile_i][1]),
-                           down = __floats2bfloat162_rn(c[tile_i][2], c[tile_i][3]);
-      *reinterpret_cast<__hip_bfloat162*>(&a[warp * 16 + g][tile_i * 8 + 2 * t]) = up;
-      *reinterpret_cast<__hip_bfloat162*>(&a[warp * 16 + g + 8][tile_i * 8 + 2 * t]) = down;
-      top += __low2float(up) * __low2float(up) + __high2float(up) * __high2float(up);
-      bottom += __low2float(down) * __low2float(down) + __high2float(down) * __high2float(down);
+    for (int j = 0; j < 4; ++j) {
+      const int col = 4 * lane + j;
+      const float f = __bfloat162float(__float2bfloat16_rn(smem_out[col >> 4][r][col & 15]));
+      sum += f * f;
     }
-    top += __shfl_xor_sync(0xffffffffULL, top, 1), bottom += __shfl_xor_sync(0xffffffffULL, bottom, 1);
-    top += __shfl_xor_sync(0xffffffffULL, top, 2), bottom += __shfl_xor_sync(0xffffffffULL, bottom, 2);
-    if (t == 0) {
-      if (first + g < n) norms[std::size_t(h) * n + first + g] = top;
-      if (first + g + 8 < n) norms[std::size_t(h) * n + first + g + 8] = bottom;
-    }
-    __syncwarp();
-    for (int r = 0; r < 16; ++r)
-      if (first + r < n)
-        *reinterpret_cast<uint2*>(&kp[(std::size_t(h) * n + first + r) * head_dim + 4 * lane]) =
-            *reinterpret_cast<const uint2*>(&a[warp * 16 + r][4 * lane]);
-    __syncwarp();
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffULL, sum, off);
+    if (lane == 0) norms[std::size_t(h) * n + t] = sum;
   }
 }
 
@@ -289,9 +280,9 @@ void fit_factor(const Source& src, const Domain& domain, __hip_bfloat16* factor,
   if (src.input == Input::centred)
     throw std::runtime_error("fit_factor: Input::centred is not supported");
   const std::size_t bytes = detail::factor_smem_bytes();
-  if (std::size_t(ptx::device_smem_per_block_optin()) < bytes)
+  if (std::size_t(tela::kernels::device_smem_per_block_optin()) < bytes)
     throw std::runtime_error("fit_factor: device opt-in shared memory smaller than factor kernel requirement");
-  ptx::configure_smem<factor_kernel<false>>(int(bytes));
+  tela::kernels::configure_smem<factor_kernel<false>>(int(bytes));
   factor_kernel<false><<<domain.heads, k_gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
   CUDA_CHECK(hipGetLastError());
 }
@@ -303,14 +294,13 @@ std::size_t factor_smem_bytes() noexcept {
 }
 
 std::size_t project_smem_bytes() noexcept {
-  return k_project_tri_blocks * 16 * 16 * sizeof(__hip_bfloat16) +
-         k_project_rows * (head_dim + k_project_pad) * sizeof(__hip_bfloat16);
+  return std::size_t(16 * head_dim) * sizeof(hip_bfloat16) + std::size_t(8 * 16 * 16) * sizeof(float);
 }
 
 void launch_factor_samples(const __hip_bfloat16* q_samples, const Domain& domain, __hip_bfloat16* factor,
                            hipStream_t stream) {
   const std::size_t bytes = factor_smem_bytes();
-  ptx::configure_smem<factor_kernel<true>>(int(bytes));
+  tela::kernels::configure_smem<factor_kernel<true>>(int(bytes));
   factor_kernel<true><<<domain.heads, k_gram_threads, bytes, stream>>>(Source{}, q_samples, domain, factor);
   CUDA_CHECK(hipGetLastError());
 }
@@ -318,18 +308,13 @@ void launch_factor_samples(const __hip_bfloat16* q_samples, const Domain& domain
 void launch_project(bool chunked, const Source& src, const std::int8_t* k_int8, const float* k_scale,
                     const Domain& domain, const __hip_bfloat16* factor, __hip_bfloat16* kp, float* norms,
                     hipStream_t stream) {
-  const std::size_t bytes = project_smem_bytes();
-  const dim3 grid(domain.heads, div_up(domain.video_tokens, k_project_rows * k_project_chunks));
+  const dim3 grid(domain.heads, div_up(domain.video_tokens, 16));
   if (chunked) {
-    ptx::configure_smem<project_kernel<true>>(int(bytes));
-    project_kernel<true><<<grid, k_project_threads, bytes, stream>>>(src, k_int8, k_scale, domain, factor, kp, norms, 0);
+    project_kernel<true><<<grid, 256, 0, stream>>>(src, k_int8, k_scale, domain, factor, kp, norms, 0);
   } else {
-    ptx::configure_smem<project_kernel<false>>(int(bytes));
-    project_kernel<false><<<grid, k_project_threads, bytes, stream>>>(src, k_int8, k_scale, domain, factor, kp, norms, 0);
+    project_kernel<false><<<grid, 256, 0, stream>>>(src, k_int8, k_scale, domain, factor, kp, norms, 0);
   }
   CUDA_CHECK(hipGetLastError());
 }
-
-}
-
-}
+}  // namespace detail
+}  // namespace tela::attn

@@ -1,7 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
 
@@ -102,11 +101,13 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
                        Path path, hipStream_t stream) {
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
-  if (path == Path::mma_fp4) {
-    run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
-    return;
-  }
-  const bool is_fp8_v = (path == Path::mma_fp8) && ptx::device_has_fp8();
+  if (path == Path::mma_fp4)
+    throw std::runtime_error("Spark mma_fp4 is not supported on gfx1151; use --quant attn=int8");
+  if (path == Path::mma_fp8)
+    throw std::runtime_error("Spark mma_fp8 is not supported on gfx1151; use --quant attn=int8");
+  if (path != Path::mma_int8 && path != Path::mma_int8_f16)
+    throw std::runtime_error("Spark requires the int8 path on gfx1151 (use --quant attn=int8)");
+  const bool is_fp8_v = false;
   if (src.input == Input::qkv) {
     CUDA_CHECK(hipMemsetAsync(b.v_scale, 0, std::size_t(dims.heads) * head_dim * sizeof(float), stream));
     quantize_qkv_fast(src, dims, a.query_permutation, order, b, stream);
@@ -121,8 +122,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __hip_bfloat16* out,
                        hipStream_t stream) {
-  const Path path = ptx::device_has_fp8() ? Path::mma_fp8 : Path::mma_int8;
-  run_spark_ordered(src, a, order, workspace, out, path, stream);
+  run_spark_ordered(src, a, order, workspace, out, Path::mma_int8, stream);
 }
 
 void attend(const Source& src, const SparkArgs& a, void* workspace, __hip_bfloat16* out, hipStream_t stream) {

@@ -7,6 +7,8 @@
 
 #include "core/check.h"
 #include "kernels/attn/rows.cuh"
+#include "kernels/attn/spark/buffers.h"
+#include "kernels/attn/spark/reblock.h"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_bfloat16.h>
@@ -185,18 +187,52 @@ attend_dense_kernel(const __hip_bfloat16* __restrict__ qkv, const __hip_bfloat16
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows) {
   (void)path;
-  (void)kv_rows;
   if (rows <= 0 || heads <= 0) return 0;
   const int padded = (rows + kBr - 1) / kBr * kBr;
-  // Prepared Q (bf16) + prepared K (bf16).
-  return static_cast<std::size_t>(padded) * heads * head_dim * sizeof(__hip_bfloat16) * 2;
+  // Prepared Q (bf16) + prepared K (bf16) for dense attention.
+  const std::size_t dense = static_cast<std::size_t>(padded) * heads * head_dim * sizeof(__hip_bfloat16) * 2;
+  const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  if (kv_rows > 0 && kv_rows != rows) return dense;
+  if (eff_kv < rows) return dense;
+  if (rows < k_spark_min_sparse_rows || rows > k_spark_max_rows) return dense;
+  return std::max({dense, spark_bytes(rows, heads), reblock_bytes(rows, heads)});
 }
 
 void attend(const Args& args, const Plan& plan, hipStream_t stream) {
   if (args.rows <= 0 || args.heads <= 0)
     throw std::runtime_error("attn::attend: rows and heads must be positive");
-  if (plan.keys != Keys::all)
-    throw std::runtime_error("attn::attend: Spark routed/listed attention is not available on gfx1151; use --spark off (dense)");
+  if (args.path == Path::mma_fp8 || args.path == Path::mma_fp4)
+    throw std::runtime_error("attn::attend: FP8/FP4 attention is not supported on gfx1151; use --quant attn=int8");
+  if (plan.keys == Keys::listed)
+    throw std::runtime_error("attn::attend: listed key tiles are not implemented on gfx1151");
+  if (plan.keys == Keys::routed) {
+    if (plan.rows.reuse != Reuse::none)
+      throw std::runtime_error("attn::attend: KV reuse is not implemented on gfx1151 yet; run with reuse off");
+    if (!args.qkv || !args.out)
+      throw std::runtime_error("attn::attend: Spark requires packed qkv and out");
+    if (args.q != nullptr || args.k != nullptr || args.v != nullptr)
+      throw std::runtime_error("attn::attend: Spark requires packed qkv (separate q/k/v is not supported)");
+    if (args.kv_rows > 0 && args.kv_rows != args.rows)
+      throw std::runtime_error("attn::attend: Spark requires kv_rows == rows");
+    if (!args.q_norm || !args.k_norm || !args.rope)
+      throw std::runtime_error("attn::attend: Spark requires q_norm, k_norm and rope");
+    if (!plan.order || !plan.query_permutation || !plan.key_permutation || plan.sparse_rows <= 0 || plan.topk <= 0.f)
+      throw std::runtime_error("attn::attend: Spark routed plan is missing reblock permutations or sparse rows");
+    const std::size_t need = spark_bytes(args.rows, args.heads);
+    if (!args.workspace || args.workspace_bytes < need)
+      throw std::runtime_error("attn::attend: Spark workspace smaller than spark_bytes()");
+    if (plan.rows.active_rows <= 0 || plan.rows.active_rows > args.rows)
+      throw std::runtime_error("attn::attend: active_rows outside [1, rows]");
+    Source src = source(args, plan.rows.active_rows);
+    SparkArgs spark{.rows = args.rows,
+                    .heads = args.heads,
+                    .video_tokens = plan.sparse_rows,
+                    .topk = plan.topk,
+                    .query_permutation = plan.query_permutation,
+                    .key_permutation = plan.key_permutation};
+    spark::run_spark_ordered(src, spark, plan.order, args.workspace, args.out, args.path, stream);
+    return;
+  }
   if (plan.rows.reuse != Reuse::none)
     throw std::runtime_error("attn::attend: KV reuse is not implemented on gfx1151 yet; run with reuse off");
   if (!args.qkv || !args.out)
@@ -209,7 +245,9 @@ void attend(const Args& args, const Plan& plan, hipStream_t stream) {
     throw std::runtime_error("attn::attend: H3 dense attention requires q_norm, k_norm and rope (use the dense path; the sparse path needs the same)");
 
   const int padded = (args.rows + kBr - 1) / kBr * kBr;
-  const std::size_t need = workspace_bytes(args.path, args.rows, args.heads, 0);
+  // Dense attention only needs prepared Q and K (bf16); Spark/reblock workspace
+  // may be larger, so size the split from the dense portion explicitly.
+  const std::size_t need = static_cast<std::size_t>(padded) * args.heads * head_dim * sizeof(__hip_bfloat16) * 2;
   std::uint8_t* mem = static_cast<std::uint8_t*>(args.workspace);
   bool owned = false;
   if (mem == nullptr || args.workspace_bytes < need) {

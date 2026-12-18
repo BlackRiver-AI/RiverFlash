@@ -1,5 +1,4 @@
 #include "hip/hip_runtime.h"
-#include "kernels/attn/common/ptx.cuh"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
 

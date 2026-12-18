@@ -1,12 +1,13 @@
 #include "hip/hip_runtime.h"
 #include "kernels/attn/spark/buffers.h"
 #include "kernels/attn/spark/layout.cuh"
-#include "kernels/common/l2.cuh"
 
 #include "core/check.h"
 #include "core/math.h"
 
 #include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+#include <rocwmma.hpp>
 
 namespace tela::attn::spark {
 namespace {
@@ -15,100 +16,65 @@ constexpr int score_threads = 128;
 constexpr int select_threads = 256, select_warps = select_threads / 32;
 constexpr int cached_codes_max = 2048;
 
+// Query-tile centroid x key-tile pooled-K scores. Both operands use the same
+// physical dim permutation, so the integer dot product over physical columns is
+// identical to the upstream permuted QK product. 128 threads = 4 warps, one
+// 16-query tile per warp, 16 key tiles per rocWMMA step.
 __global__ void __launch_bounds__(score_threads)
-    score_keys(const std::int8_t* centroid, const float* centroid_scale, const std::int8_t* pool_k, const float* pool_scale,
-               std::uint16_t* keys, int tiles, int padded) {
-  __shared__ __align__(16) std::int8_t pooled[tile * head_dim];
-  tela::kernels::pdl_wait();
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int g = lane >> 2, qd = lane & 3;
-  const int h = blockIdx.y;
-  const int q0 = blockIdx.x * tile + warp * 16 + g;
-  const int qr[2] = {q0, q0 + 8};
-  const bool is_live[2] = {qr[0] < tiles, qr[1] < tiles};
+    score_keys(const std::int8_t* __restrict__ centroid, const float* __restrict__ centroid_scale,
+               const std::int8_t* __restrict__ pool_k, const float* __restrict__ pool_scale,
+               std::uint16_t* __restrict__ keys, int tiles, int padded) {
+  using namespace rocwmma;
+  __shared__ std::int32_t s_out[4][256];
+  const int tid = int(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int h = int(blockIdx.y);
+  const int q_base = int(blockIdx.x) * tile;
+  const int q0 = q_base + warp * 16;
+  const int q_safe = min(q0, tiles - 1);
+  const int width = head_dim;
 
-  uint32_t qa[k_chunks][4];
-  float qsc[2];
-  {
-    const int r0 = min(qr[0], tiles - 1), r1 = min(qr[1], tiles - 1);
-    const std::int8_t* p0 = centroid + (std::size_t(h) * tiles + r0) * head_dim;
-    const std::int8_t* p1 = centroid + (std::size_t(h) * tiles + r1) * head_dim;
+  fragment<matrix_a, 16, 16, 32, rocwmma::int8_t, row_major> qa[4];
+  const rocwmma::int8_t* qrow = reinterpret_cast<const rocwmma::int8_t*>(
+      centroid + (std::size_t(h) * tiles + q_safe) * width);
 #pragma unroll
-    for (int kc = 0; kc < k_chunks; ++kc) {
-      const int c0 = kc * 32 + qd * 8;
-      const uint2 a0 = *reinterpret_cast<const uint2*>(p0 + c0);
-      const uint2 a1 = *reinterpret_cast<const uint2*>(p1 + c0);
-      qa[kc][0] = a0.x, qa[kc][2] = a0.y;
-      qa[kc][1] = a1.x, qa[kc][3] = a1.y;
+  for (int kc = 0; kc < 4; ++kc) load_matrix_sync(qa[kc], qrow + kc * 32, width);
+
+  auto qsc = [&](int r) -> float {
+    const int q = q0 + r;
+    return q < tiles ? centroid_scale[std::size_t(h) * tiles + q] * k_scale_log2 : 0.f;
+  };
+
+  for (int kb = 0; kb < tiles; kb += 16) {
+    const int krow = min(kb, padded - 1);
+    const rocwmma::int8_t* prow = reinterpret_cast<const rocwmma::int8_t*>(
+        pool_k + (std::size_t(h) * padded + krow) * width);
+    fragment<accumulator, 16, 16, 32, std::int32_t> acc;
+    fill_fragment(acc, 0);
+#pragma unroll
+    for (int kc = 0; kc < 4; ++kc) {
+      fragment<matrix_b, 16, 16, 32, rocwmma::int8_t, col_major> kb_f;
+      load_matrix_sync(kb_f, prow + kc * 32, width);
+      mma_sync(acc, qa[kc], kb_f, acc);
     }
-    qsc[0] = is_live[0] ? centroid_scale[std::size_t(h) * tiles + r0] * k_scale_log2 : 0.f;
-    qsc[1] = is_live[1] ? centroid_scale[std::size_t(h) * tiles + r1] * k_scale_log2 : 0.f;
+    store_matrix_sync(s_out[warp], acc, 16, mem_row_major);
+    __syncwarp();
+    if (q0 >= tiles) continue;
+#pragma unroll
+    for (int idx = lane; idx < 256; idx += 32) {
+      const int r = idx >> 4, c = idx & 15;
+      const int q = q0 + r, k = kb + c;
+      if (q >= tiles || k >= tiles) continue;
+      const float score = static_cast<float>(s_out[warp][idx]) * qsc(r) *
+                          pool_scale[std::size_t(h) * padded + k];
+      const __half hs = __float2half_rn(score);
+      keys[(std::size_t(h) * tiles + q) * tiles + k] = *reinterpret_cast<const std::uint16_t*>(&hs);
+    }
+    __syncwarp();
   }
-
-  for (int gs = 0; gs < tiles; gs += tile) {
-    __syncthreads();
-    for (int idx = tid; idx < tile * (head_dim / 16); idx += score_threads) {
-      const int p = idx / (head_dim / 16), c16 = idx % (head_dim / 16);
-      copy_async16_cached(pooled + p * k_row + ((c16 ^ swizzle_k(p)) << 4),
-                          pool_k + (std::size_t(h) * padded + gs + p) * head_dim + c16 * 16);
-    }
-    commit_copies();
-    wait_copies<0>();
-    __syncthreads();
-
-    std::int32_t s_acc[k_score_tiles][4];
-    tile_qk(pooled, qa, g, qd, s_acc);
-    __syncthreads();
-    auto* s_out = reinterpret_cast<__half*>(pooled);
-#pragma unroll
-    for (int nt = 0; nt < k_score_tiles; ++nt) {
-      const int c0 = nt * 8 + qd * 2;
-      const float2 ks = *reinterpret_cast<const float2*>(pool_scale + std::size_t(h) * padded + gs + c0);
-#pragma unroll
-      for (int rr = 0; rr < 2; ++rr) {
-        const __half2 h2 = __floats2half2_rn(static_cast<float>(s_acc[nt][rr * 2]) * qsc[rr] * ks.x,
-                                             static_cast<float>(s_acc[nt][rr * 2 + 1]) * qsc[rr] * ks.y);
-        *reinterpret_cast<__half2*>(s_out + (warp * 16 + g + rr * 8) * tile + c0) = h2;
-      }
-    }
-    __syncthreads();
-    const int q_base = blockIdx.x * tile;
-    const bool vec16 = (gs + tile <= tiles) && ((tiles & 7) == 0) &&
-                       ((reinterpret_cast<std::uintptr_t>(keys) & 15u) == 0);
-    if (vec16) {
-      const std::uint64_t pol = l2::policy<l2::Evict::first>();
-#pragma unroll
-      for (int it = 0; it < 4; ++it) {
-        const int idx = tid + it * score_threads;
-        const int lr = idx >> 3, lc = (idx & 7) << 3;
-        const int gr = q_base + lr;
-        if (gr < tiles) {
-          l2::st16<l2::Evict::first>(keys + (std::size_t(h) * tiles + gr) * tiles + gs + lc,
-                                     *reinterpret_cast<const uint4*>(s_out + lr * tile + lc), pol);
-        }
-      }
-    } else {
-      const int rem = min(tile, tiles - gs);
-      for (int lr = warp; lr < tile; lr += 4) {
-        const int gr = q_base + lr;
-        if (gr >= tiles) continue;
-        __half* dst = reinterpret_cast<__half*>(keys + (std::size_t(h) * tiles + gr) * tiles + gs);
-        const __half* src = s_out + lr * tile;
-        const bool aligned4 = (reinterpret_cast<std::uintptr_t>(dst) & 3u) == 0;
-        if (aligned4 && (rem & 1) == 0) {
-          if (lane * 2 < rem) reinterpret_cast<__half2*>(dst)[lane] = reinterpret_cast<const __half2*>(src)[lane];
-        } else {
-          if (lane < rem) dst[lane] = src[lane];
-          if (lane + 32 < rem) dst[lane + 32] = src[lane + 32];
-        }
-      }
-    }
-  }
-  tela::kernels::pdl_launch_dependents();
 }
 
-__device__ __forceinline__ std::uint16_t ordered(__half x) {
-  const std::uint16_t u = __half_as_ushort(x);
+__device__ __forceinline__ std::uint16_t ordered(std::uint16_t u) {
   return (u & 0x8000u) ? std::uint16_t(~u) : std::uint16_t(u ^ 0x8000u);
 }
 
@@ -118,9 +84,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
   __shared__ std::uint32_t hist[256];
   __shared__ int warp_counts[select_warps];
   __shared__ int selected_hi, greater_hi, threshold_code;
-  tela::kernels::pdl_wait();
-
-  const int qb = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+  const int qb = int(blockIdx.x), h = int(blockIdx.y), tid = int(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;
   const std::size_t qs = std::size_t(h) * tiles + qb;
   const int words = (tiles + 31) >> 5;
@@ -134,7 +98,7 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
     return;
   }
 
-  const __half* scores = reinterpret_cast<const __half*>(keys + qs * tiles);
+  const std::uint16_t* scores = keys + qs * tiles;
   const bool cached = sink_first <= cached_codes_max;
   if (cached) {
     for (int kb = tid; kb < sink_first; kb += select_threads) s_codes[kb] = ordered(scores[kb]);
@@ -236,17 +200,16 @@ __global__ void select_keys(std::uint16_t* keys, std::int32_t* key_count, std::u
     __syncthreads();
   }
   if (tid == 0) key_count[qs] = out_offset;
-  tela::kernels::pdl_launch_dependents();
 }
 
-}
+}  // namespace
 
 void route(const Dims& dims, const Buffers& b, hipStream_t stream) {
   score_keys<<<dim3(div_up(dims.tiles, tile), dims.heads), score_threads, 0, stream>>>(
       b.centroid, b.centroid_scale, b.pool_k, b.pool_scale, b.keys, dims.tiles, dims.padded);
   CUDA_CHECK(hipGetLastError());
-  select_keys<<<dim3(dims.tiles, dims.heads), select_threads, 0, stream>>>(b.keys, b.key_count, b.unrouted, dims.tiles, dims.topk,
-                                                                           dims.sink_first);
+  select_keys<<<dim3(dims.tiles, dims.heads), select_threads, 0, stream>>>(
+      b.keys, b.key_count, b.unrouted, dims.tiles, dims.topk, dims.sink_first);
   CUDA_CHECK(hipGetLastError());
 }
 

@@ -23,11 +23,14 @@ cmake --build hip/build -j
 ./hip/build/engine/rf_linear_smoke
 ./hip/build/engine/rf_attn_smoke
 ./hip/build/engine/rf_dwd_smoke
+./hip/build/engine/rf_spark_smoke
 ```
 
-Two complete native H3 renders are documented in [RESULTS.md](RESULTS.md):
-the Ref2VA 6-step video-VAE run and the FL2VA + pi-H3 1.5 2-step DWD run
-(832x480, 73 frames, synchronized 32 kHz stereo audio, no video VAE decode).
+Complete native H3 renders are documented in [RESULTS.md](RESULTS.md): the
+Ref2VA 6-step video-VAE run, the FL2VA + pi-H3 1.5 2-step DWD run, the hybrid
+FL2VA + Ref2VA-conditioned DWD run, and the Spark sparse-attention hybrid
+render (all 832x480, 73 frames, synchronized 32 kHz stereo audio, DWD paths
+without video VAE decode).
 
 Current output:
 
@@ -54,6 +57,7 @@ SMOKE OK
 | `tela::linear` INT8 ConvRot + BF16 | hipBLAS INT8 GEMM (`HIPBLAS_COMPUTE_32I`) + fused dequant/bias epilogue; BF16 via rocWMMA; seeded stochastic ConvRot rounding for LoRA fold | `rf_linear_smoke`: int8 out_rel 0.00344; real H3 `blocks.0.attn.qkv_proj` max_rel 0.00274; hipBLAS INT8 ≈40 TFLOPS on gfx1151 |
 | H3 DiT dense attention | rocWMMA bf16 flash attention (128 query rows/block, 32-key tiles, online softmax), full non-causal, exact QK RMSNorm + packed bf16 RoPE | `rf_attn_smoke`: max_abs 0.00159; causal reference differs by 1.03; ≈8.4 TFLOPS/layer at 9457 rows / 56 heads |
 | H3 pi-H3 1.5 DWD head | native HIP projection/expand/RoPE/QKV-split/unpatchify + rocWMMA indexed window attention (64 query rows/block, 32-key tiles, online softmax); FL2VA base + pi-H3 2/4-step adapter overlay/LoRA fold; 8-layer INT8/BF16 pixel refiner; bypasses video VAE decode | `rf_dwd_smoke`: all 7 kernels match CPU; indexed attention max_abs `0.00195` with tail masking and multi-tile queries; 832x480 73-frame 2-step render verified (see RESULTS.md) |
+| H3 Spark sparse attention | native HIP port of upstream Spark (non-chunked routed path): rocWMMA BF16 reblock factor/projection, FP16 reblock scoring/routing, quantize/summarize kernels, rocWMMA INT8 route score, exact INT8 QK + uint8-P/int8-V PV with summary keys/dense suffix; gfx1151 reports `mma_int8`, FP8/FP4 rejected | `rf_spark_smoke`: reblock factor/project, 8580-token reblock bijection, route large-dim oracle (151 tiles, 3 groups, 5 bitmask words), quantize/summarize oracle, exact sparse/dense oracle max_abs `0.00195`; 832x480 73-frame Spark hybrid render verified (see RESULTS.md) |
 | `flash::attend` | HIP flash attention for Qwen3-VL / video VAE: GQA, causal/full, segments, prefix KV, key_bias, QK RMSNorm/RoPE, head_dim 64/72/128 | `rf_flash_smoke`: max_abs ≈0.0019 across all modes, prefix KV exact |
 | conv3d | HIP im2col + hipBLAS GEMM/exact int32 epilogue; FP16 & INT8 ConvRot weight preparation | `rf_conv_smoke`: fp16 max_abs 0.00191, int8_rot max_abs 0.00257 |
 | Video VAE kernels | ported patch/quant kernels, BF16 attention via `flash::attend`, encoder/decoder wired | used in verified end-to-end render |
@@ -155,15 +159,39 @@ SolH3DWDHead`, `vae SolH3DWDHead`). The generated flat-vector orange fox,
 background and waving/talking motion closely match `ref_character.png`
 (unlike the prompt-only FL2VA DWD render).
 
+## Spark sparse attention render (FL2VA + Ref2VA + pi-H3 DWD)
+
+`rf_cli render` completed the same hybrid FL2VA + true Ref2VA-conditioned
+pi-H3 1.5 2-step DWD render with Spark sparse attention enabled on both steps
+(`--spark on --spark-min-rows 4096 --spark-warmup 0`):
+
+- `832x480`, H.264 High/yuv420p, `24 fps`, `73` frames, `3.041667 s`
+- AAC-LC `32000 Hz` stereo, `3.042 s`, non-silent (RMS `0.0841`, peak `0.5278`)
+- Wall `0:59.26` (pipeline `58.74 s`; DiT `49.43 s`; DWD head path `3.70 s`;
+  encode `0.42 s`; audio decode `0.23 s`; peak VRAM `21.44 GiB`; max RSS
+  `1.41 GB`; output `433,870 bytes`; SHA-256
+  `af211171cc90f1e51febe078098746c5ec9155af52d17317712d538f7c761823`)
+- Log: `gpu ... | int8.base.mma_int8.mma_int8`,
+  `attention Spark fidelity | top-k 20 % | 0 dense steps`; FL2VA checkpoint
+  retained, video VAE encoder used for `--ref`, video VAE decoder bypassed,
+  `decode dwd_head: SolH3DWDHead`
+- Frames inspected: clean flat-vector orange fox, waving/talking animation,
+  no blank/corrupt frames or black blocks (max 4 black pixels/frame = eyes);
+  mean adjacent-frame pixel diff `1.66`
+
+See [RESULTS.md](RESULTS.md) for Oracle checks and details.
+
 ## Explicitly unsupported on gfx1151 (fail-fast)
 
 These paths are not silently emulated; they throw a clear error if requested:
-Spark routed/listed attention, KV reuse, chunked QKV attention (`--qkv-chunk`),
-runtime `:branch` LoRA adapters (folded LoRA works), INT4/W4A8/NVFP4 DiT and
-video-VAE paths, INT4 calibration/quantisation, TAE preview decoder, BF16
-latent upscaler conv3d, and auxiliary model families (SeedVR2, RelayVSR,
-Ideogram 4.6). Use `--spark off --qkv-chunk off --lora <file>:1.0:fold` and the
-INT8/INT8-ConvRot checkpoints for the verified dense path; DWD decoding uses
+Spark listed key tiles and chunked-QKV Spark paths, KV reuse, chunked QKV
+attention (`--qkv-chunk`), runtime `:branch` LoRA adapters (folded LoRA works),
+INT4/W4A8/NVFP4 DiT and video-VAE paths, INT4 calibration/quantisation, TAE
+preview decoder, BF16 latent upscaler conv3d, and auxiliary model families
+(SeedVR2, RelayVSR, Ideogram 4.6). Full non-chunked Spark routed attention is
+supported on gfx1151; explicit FP8/FP4 attention requests are rejected.
+Use `--qkv-chunk off --lora <file>:1.0:fold` and the INT8/INT8-ConvRot
+checkpoints for the verified paths; DWD decoding uses
 `--dwd-adapter <pi_h3_1_5_*step_dwd_adapter.safetensors>` on the compatible
 FL2VA base.
 

@@ -28,6 +28,13 @@ file(GLOB_RECURSE RF_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${RF_ENGINE_SRC}/models/common/hessian.cu
   ${RF_ENGINE_SRC}/kernels/attn/online_softmax.cu
   ${RF_ENGINE_SRC}/kernels/attn/attn_helpers_hip.cpp
+  ${RF_ENGINE_SRC}/kernels/attn/spark/reblock_project.cu
+  ${RF_ENGINE_SRC}/kernels/attn/spark/reblock.cu
+  ${RF_ENGINE_SRC}/kernels/attn/spark/quantize.cu
+  ${RF_ENGINE_SRC}/kernels/attn/spark/summarize.cu
+  ${RF_ENGINE_SRC}/kernels/attn/spark/route.cu
+  ${RF_ENGINE_SRC}/kernels/attn/spark/exact.cu
+  ${RF_ENGINE_SRC}/kernels/attn/spark/spark.cu
   ${RF_ENGINE_SRC}/kernels/common/l2_hip.cpp
 )
 # Not ported yet (P1/P2 or pending VAE/TAE kernel work): keep out of the default build.
@@ -82,13 +89,19 @@ add_library(rf_attn STATIC ${RF_ATTN_SOURCES})
 target_include_directories(rf_attn PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
 target_compile_options(rf_attn PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
-target_link_libraries(rf_attn PUBLIC rf_core hip::device)
+target_link_libraries(rf_attn PUBLIC rf_kernels rf_core hip::device)
 
 add_executable(rf_attn_smoke tests/attn_smoke.hip)
 target_include_directories(rf_attn_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
 target_compile_options(rf_attn_smoke PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
 target_link_libraries(rf_attn_smoke PRIVATE rf_attn rf_core hip::device)
+
+add_executable(rf_spark_smoke tests/spark_smoke.hip)
+target_include_directories(rf_spark_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
+target_compile_options(rf_spark_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_spark_smoke PRIVATE rf_attn rf_kernels rf_core hip::device)
 
 add_executable(rf_flash_smoke tests/flash_smoke.hip)
 target_include_directories(rf_flash_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})

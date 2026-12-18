@@ -4,9 +4,11 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/launch.cuh"
+#include "kernels/attn/rows.cuh"
 
 #include <hip/hip_fp16.h>
+#include <rocwmma.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -65,11 +67,7 @@ void walk(int leaves, int level, std::vector<Level>& levels) {
   }
 }
 
-__device__ __forceinline__ float div_full(float a, float b) {
-  float r;
-  asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
-  return r;
-}
+__device__ __forceinline__ float div_full(float a, float b) { return __fdiv_rn(a, b); }
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffULL, v, o);
@@ -188,55 +186,45 @@ __device__ void sort_keys(Key* keys, int size) {
 
 template <class Row, class Store>
 __device__ void score_tile(const Row& row, __half* tile_buf, const __half* wanted, const Store& store) {
-  const int lane = threadIdx.x & 31, chunk = lane & 15;
-  uint4 loaded[8];
-#pragma unroll
+  using namespace rocwmma;
+  const int lane = int(threadIdx.x) & 31;
+  const int half = lane >> 4, chunk = lane & 15;
   for (int it = 0; it < 8; ++it) {
-    const __hip_bfloat16* source = row(2 * it + (lane >> 4));
-    loaded[it] = source ? *reinterpret_cast<const uint4*>(source + 8 * chunk) : make_uint4(0, 0, 0, 0);
-  }
+    const int i = 2 * it + half;
+    const __hip_bfloat16* source = row(i);
+    float x[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (source) {
+      const uint4 loaded = *reinterpret_cast<const uint4*>(source + 8 * chunk);
+      const unsigned w[4] = {loaded.x, loaded.y, loaded.z, loaded.w};
 #pragma unroll
-  for (int it = 0; it < 8; ++it) {
-    const int i = 2 * it + (lane >> 4);
-    float x[8];
-    unpack8(loaded[it], x);
+      for (int j = 0; j < 4; ++j) {
+        x[2 * j] = __uint_as_float(w[j] << 16);
+        x[2 * j + 1] = __uint_as_float(w[j] & 0xffff0000u);
+      }
+    }
     float sum = 0.f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) sum = fmaf(x[j], x[j], sum);
 #pragma unroll
     for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffULL, sum, o);
     const float norm = fmaxf(sqrtf(sum), 1e-12f);
-    uint4 packed;
-    unsigned* words = reinterpret_cast<unsigned*>(&packed);
+    __half* dst = tile_buf + i * k_tile_stride + 8 * chunk;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const __half2 pair = __floats2half2_rn(div_full(x[2 * j], norm), div_full(x[2 * j + 1], norm));
-      words[j] = *reinterpret_cast<const unsigned*>(&pair);
-    }
-    *reinterpret_cast<uint4*>(&tile_buf[i * k_tile_stride + 8 * chunk]) = packed;
+    for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(div_full(x[j], norm));
   }
   __syncwarp();
-  float low[4] = {}, high[4] = {};
+  fragment<accumulator, 16, 16, 16, float> c;
+  fill_fragment(c, 0.f);
   for (int k = 0; k < head_dim / 16; ++k) {
-    std::uint32_t a[4], b[4];
-    ptx::ldsm4(a, ptx::to_smem(&tile_buf[((lane & 7) + ((lane >> 3) & 1) * 8) * k_tile_stride + k * 16 + (lane >> 4) * 8]));
-    ptx::ldsm4(b, ptx::to_smem(&wanted[(((lane >> 4) & 1) * 8 + (lane & 7)) * k_tile_stride + k * 16 + ((lane >> 3) & 1) * 8]));
-    ptx::mma_f16(low, a, b[0], b[1]);
-    ptx::mma_f16(high, a, b[2], b[3]);
+    fragment<matrix_a, 16, 16, 16, __half, row_major> a;
+    load_matrix_sync(a, tile_buf + k * 16, k_tile_stride);
+    fragment<matrix_b, 16, 16, 16, __half, col_major> b;
+    load_matrix_sync(b, wanted + k * 16, k_tile_stride);
+    mma_sync(c, a, b, c);
   }
-  const int g = lane >> 2, t = lane & 3;
-  __syncwarp();
-  float* st = reinterpret_cast<float*>(tile_buf);
-  constexpr int k_st_stride = 17;  // bank-conflict-free stride for 16 rows
-  st[(2 * t) * k_st_stride + g] = low[0], st[(2 * t + 1) * k_st_stride + g] = low[1];
-  st[(2 * t) * k_st_stride + g + 8] = low[2], st[(2 * t + 1) * k_st_stride + g + 8] = low[3];
-  st[(8 + 2 * t) * k_st_stride + g] = high[0], st[(9 + 2 * t) * k_st_stride + g] = high[1];
-  st[(8 + 2 * t) * k_st_stride + g + 8] = high[2], st[(9 + 2 * t) * k_st_stride + g + 8] = high[3];
-  __syncwarp();
-  const int r16 = lane & 15, d_half = lane >> 4;
+  const int col = lane & 15;
 #pragma unroll
-  for (int d0 = 0; d0 < 16; d0 += 2) store(r16, d0 + d_half, st[(d0 + d_half) * k_st_stride + r16]);
-  __syncwarp();
+  for (int i = 0; i < 8; ++i) store(2 * i + half, col, c[i]);
 }
 
 struct Proxy {
@@ -851,7 +839,7 @@ LaunchPlan validate_inputs(const Call& call) {
          "scratch overlaps permutation buffer");
   ensure(!call.teacher || !overlaps(call.scratch, c.total, call.teacher, perm_bytes), "scratch overlaps teacher buffer");
   ensure(!call.margin || !overlaps(call.scratch, c.total, call.margin, 2 * perm_bytes), "scratch overlaps margin buffer");
-  const std::size_t smem_optin = std::size_t(ptx::device_smem_per_block_optin());
+  const std::size_t smem_optin = std::size_t(tela::kernels::device_smem_per_block_optin());
   ensure(smem_optin >= k_carve_smem_floor_bytes && smem_optin >= detail::project_smem_bytes() &&
              smem_optin >= k_root_smem_bytes && smem_optin >= k_score_smem_bytes &&
              (call.factor || smem_optin >= detail::factor_smem_bytes()),
@@ -886,17 +874,17 @@ void launch_root(const Call& call, const LaunchPlan& plan, const Scratch& sc, hi
     factor = sc.factor;
   }
   detail::launch_project(call.chunked, call.src, call.k_int8, call.k_scale, call.domain, factor, sc.kp, sc.norms, stream);
-  ptx::configure_smem<root_kernel>(int(k_root_smem_bytes));
+  tela::kernels::configure_smem<root_kernel>(int(k_root_smem_bytes));
   root_kernel<<<heads, k_root_threads, k_root_smem_bytes, stream>>>(sc.kp, sc.norms, tokens, leaves, sc.aside, sc.dirs, 0);
   CUDA_CHECK(hipGetLastError());
-  ptx::configure_smem<root_score_kernel>(int(k_score_smem_bytes));
+  tela::kernels::configure_smem<root_score_kernel>(int(k_score_smem_bytes));
   root_score_kernel<<<dim3(div_up(tokens, 16 * k_tile_warps), heads), k_tile_warps * 32, k_score_smem_bytes, stream>>>(
       sc.kp, sc.dirs, tokens, sc.scores, 0);
   CUDA_CHECK(hipGetLastError());
   const std::size_t row_bytes = std::size_t(round_up(tokens, 16));
   const bool global_tags = !call.teacher && row_bytes > std::size_t(plan.route_smem_avail);
   const std::size_t route_bytes = global_tags ? 0 : (call.teacher ? 2 : 1) * row_bytes;
-  if (route_bytes > 0) ptx::configure_smem<route_kernel>(int(route_bytes));
+  if (route_bytes > 0) tela::kernels::configure_smem<route_kernel>(int(route_bytes));
   route_kernel<<<heads, k_root_threads, route_bytes, stream>>>(
       sc.scores, sc.aside, call.teacher, global_tags ? sc.tags : nullptr, tokens, leaves, plan.quant, call.key_perm, call.margin, 0);
   CUDA_CHECK(hipGetLastError());
@@ -906,7 +894,7 @@ template <int Threads>
 void launch_level_t(dim3 grid, std::size_t bytes, const Scratch& sc, std::int32_t* perm, const std::int32_t* teacher,
                     float* margin, int tokens, int leaves, int level, int rows, int max_children, Quant quant,
                     hipStream_t stream) {
-  ptx::configure_smem<level_kernel<Threads>>(int(bytes));
+  tela::kernels::configure_smem<level_kernel<Threads>>(int(bytes));
   level_kernel<Threads><<<grid, Threads, bytes, stream>>>(sc.kp, perm, teacher, sc.scores, margin, tokens, leaves,
                                                           level, rows, max_children, quant, 0);
   CUDA_CHECK(hipGetLastError());
@@ -926,17 +914,17 @@ void launch_level_global(const Scratch& sc, const std::int32_t* perm_in, std::in
                          int tokens, int leaves, int heads, int level, int max_rows, int route_smem_avail, Quant quant,
                          hipStream_t stream) {
   const int num_nodes = 1 << (4 * level);
-  ptx::configure_smem<level_directions_kernel>(int(k_root_smem_bytes));
+  tela::kernels::configure_smem<level_directions_kernel>(int(k_root_smem_bytes));
   level_directions_kernel<<<dim3(num_nodes, heads), k_root_threads, k_root_smem_bytes, stream>>>(sc.kp, perm_in, tokens, leaves, level, num_nodes, sc.dirs);
   CUDA_CHECK(hipGetLastError());
-  ptx::configure_smem<level_score_kernel>(int(k_score_smem_bytes));
+  tela::kernels::configure_smem<level_score_kernel>(int(k_score_smem_bytes));
   level_score_kernel<<<dim3(num_nodes, div_up(max_rows, 16 * k_tile_warps), heads), k_tile_warps * 32, k_score_smem_bytes, stream>>>(
       sc.kp, perm_in, sc.dirs, tokens, leaves, level, num_nodes, sc.scores);
   CUDA_CHECK(hipGetLastError());
   const std::size_t row_bytes = std::size_t(round_up(max_rows, 16));
   const bool global_tags = row_bytes > std::size_t(route_smem_avail);
   const std::size_t route_bytes = global_tags ? 0 : row_bytes;
-  if (route_bytes > 0) ptx::configure_smem<level_route_kernel>(int(route_bytes));
+  if (route_bytes > 0) tela::kernels::configure_smem<level_route_kernel>(int(route_bytes));
   level_route_kernel<<<dim3(num_nodes, heads), k_root_threads, route_bytes, stream>>>(
       sc.scores, perm_in, global_tags ? sc.tags : nullptr, tokens, leaves, level, quant, perm_out, margin);
   CUDA_CHECK(hipGetLastError());
@@ -970,7 +958,7 @@ void execute(const Call& call, hipStream_t stream) {
 
 int device_node_rows(int device, bool has_teacher) {
   if (device < -1) throw std::runtime_error("reblock_max_node_rows: invalid device " + std::to_string(device));
-  return max_node_rows_for_smem(std::size_t(ptx::device_smem_per_block_optin(device)), has_teacher);
+  return max_node_rows_for_smem(std::size_t(tela::kernels::device_smem_per_block_optin(device)), has_teacher);
 }
 
 }

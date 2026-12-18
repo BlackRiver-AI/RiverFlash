@@ -56,8 +56,11 @@ Facts read(int device) {
   facts.smem_per_sm = props.sharedMemPerMultiprocessor;
   facts.smem = props.sharedMemPerBlockOptin;
   facts.vram = props.totalGlobalMem;
-  facts.has_fp8 = facts.cc >= 89;
-  facts.has_fp4 = facts.cc == 120 || facts.cc == 121;
+  // This backend is the gfx1151 (RDNA 3.5) HIP port: there is no CUDA FP8
+  // tensor-core path, so route attention through the INT8/bf16 path and reject
+  // explicit attn=fp8/fp4 overrides instead of silently emulating them.
+  facts.has_fp8 = false;
+  facts.has_fp4 = false;
   facts.is_integrated = props.integrated != 0;
   return facts;
 }

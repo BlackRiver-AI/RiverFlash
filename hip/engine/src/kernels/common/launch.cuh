@@ -115,11 +115,16 @@ inline int device_cc(int dev = -1) {
   return major * 10 + device_attr<hipDeviceAttributeComputeCapabilityMinor>(dev);
 }
 
-inline bool device_has_fp8(int dev = -1) { return device_cc(dev) >= 89; }
+// gfx1151 (RDNA 3.5) has no FP8/FP4 matrix cores; keep the HIP port on the
+// INT8/bf16 path and reject explicit FP8/FP4 requests rather than emulating them.
+inline bool device_has_fp8(int dev = -1) {
+  (void)dev;
+  return false;
+}
 
 inline bool device_has_fp4(int dev = -1) {
-  const int cc = device_cc(dev);
-  return cc == 120 || cc == 121;
+  (void)dev;
+  return false;
 }
 
 inline bool device_supports_pdl(int dev = -1) { return device_attr<hipDeviceAttributeComputeCapabilityMajor>(dev) >= 9; }
