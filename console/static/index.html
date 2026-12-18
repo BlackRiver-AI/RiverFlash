@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RiverFlash Console</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">RF</span>
+      <div>
+        <h1>RiverFlash Console</h1>
+        <p class="subtitle">Local inference console · Riverfield scheduler · loopback only</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="connection-pill" class="pill pill-muted">Connecting…</span>
+      <label class="toggle"><input id="auto-refresh" type="checkbox" checked> Auto-refresh 2s</label>
+      <button id="refresh-now" class="btn">Refresh</button>
+    </div>
+  </header>
+
+  <section class="hardware" aria-label="Hardware metrics">
+    <div id="hardware-grid" class="hardware-grid"></div>
+  </section>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <h2>Generations</h2>
+        <span id="jobs-count" class="muted"></span>
+      </div>
+      <div class="filters">
+        <input id="search" type="search" placeholder="Search id, workflow, model…" autocomplete="off">
+        <div class="filter-row">
+          <select id="status-filter" aria-label="Status filter">
+            <option value="all">All statuses</option>
+            <option value="active">Active only</option>
+            <option value="running">Running</option>
+            <option value="queued">Queued</option>
+            <option value="succeeded">Succeeded</option>
+            <option value="failed">Failed</option>
+            <option value="canceled">Canceled</option>
+          </select>
+          <select id="engine-filter" aria-label="Engine filter">
+            <option value="all">All engines</option>
+            <option value="h3-dwd">H3 DWD</option>
+            <option value="h3-comfyui">H3 ComfyUI</option>
+            <option value="relayvsr">RelayVSR</option>
+            <option value="other">Other</option>
+          </select>
+        </div>
+      </div>
+      <div id="job-list" class="job-list" role="list"></div>
+    </aside>
+
+    <section class="inspector" aria-label="Generation inspector">
+      <div id="inspector-empty" class="empty-state">
+        <h2>Select a generation</h2>
+        <p>Inspect the creative brief, compiled H3 prompt, compiler provenance, reference hashes, settings, receipt, structured logs and media. Cancellation goes through the Riverfield scheduler.</p>
+      </div>
+      <div id="inspector" class="hidden">
+        <div class="inspector-head">
+          <div>
+            <div class="inspector-title-row">
+              <h2 id="detail-title">—</h2>
+              <span id="detail-status" class="pill"></span>
+              <span id="detail-engine" class="pill pill-engine"></span>
+            </div>
+            <p id="detail-subtitle" class="muted"></p>
+          </div>
+          <div class="inspector-actions">
+            <button id="cancel-job" class="btn btn-danger hidden">Cancel via scheduler</button>
+          </div>
+        </div>
+        <div class="live-card" id="live-card"></div>
+        <nav class="tabs" id="tabs">
+          <button data-tab="overview" class="tab active">Overview</button>
+          <button data-tab="prompt" class="tab">Prompt &amp; compiler</button>
+          <button data-tab="receipt" class="tab">Receipt &amp; duration</button>
+          <button data-tab="timings" class="tab">Timings &amp; logs</button>
+          <button data-tab="media" class="tab">Media</button>
+        </nav>
+        <div id="tab-overview" class="tab-panel"></div>
+        <div id="tab-prompt" class="tab-panel hidden"></div>
+        <div id="tab-receipt" class="tab-panel hidden"></div>
+        <div id="tab-timings" class="tab-panel hidden"></div>
+        <div id="tab-media" class="tab-panel hidden"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -13,6 +13,23 @@ HIP engine — no PyTorch, no ComfyUI runtime and no CPU fallback.
 - **Model weights:** not included or redistributed here; see
   [`MODELS.md`](MODELS.md).
 
+## Local console
+
+`console/riverflash_console.py` is an independent local-only graphical console for RiverFlash and
+Riverfield-scheduled generations. Start it beside a local Riverfield server:
+
+```bash
+python3 console/riverflash_console.py --riverfield http://127.0.0.1:3100 --port 8790
+# open http://127.0.0.1:8790
+```
+
+It shows live inference stage/progress/ETA, hardware metrics with explicit unavailable states, the
+creative brief and compiled H3 prompt with compiler provenance/references/settings/receipt,
+structured native logs and media, H3 DWD vs RelayVSR stage timings, and safe cancellation through
+the Riverfield scheduler. It binds loopback only, validates IDs/media names, and is not exposed by
+the public MCP endpoint. See [`console/README.md`](console/README.md) and run
+`python3 console/test_console.py`.
+
 ## Supported hardware
 
 Only the configuration below has been validated end to end. Explicitly
