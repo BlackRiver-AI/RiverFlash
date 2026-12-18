@@ -1,30 +1,27 @@
+// RiverFlash HIP implementation of the native SolH3DWDHead kernels.
+// Elementwise projection / expand / RoPE / QKV split / RGB unpatchify are
+// direct HIP ports. Indexed window attention uses rocWMMA bf16 fragments with
+// 64 query rows per block (4 warps, 16 rows each), 32-key tiles and online
+// softmax, preserving the upstream gather-indexed window schedule and tail
+// masking semantics.
 #include "hip/hip_runtime.h"
 #include "models/h3/kernels/dwd_kernels.h"
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/attn/common/ptx.cuh"
+
+#include <hip/hip_bf16.h>
+#include <hip/hip_bfloat16.h>
+#include <hip/hip_runtime.h>
+#include <rocwmma.hpp>
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <numbers>
 
 namespace tela::model::dwd {
 namespace {
-
-__device__ __constant__ float k_color_mean[3] = {-0.03f, -0.088f, -0.188f};
-__device__ __constant__ float k_color_std[3] = {0.458f, 0.448f, 0.45f};
-static_assert(k_rope_theta == 100.f);
-__device__ __constant__ float k_rope_inv_freq[8] = {
-    1.0f,
-    0.5623413251903491f,
-    0.31622776601683794f,
-    0.17782794100389228f,
-    0.1f,
-    0.05623413251903491f,
-    0.03162277660168379f,
-    0.01778279410038923f,
-};
 
 __global__ void project_norm_params_kernel(const float* __restrict__ t_emb, const float* __restrict__ weight,
                                            const float* __restrict__ bias, float* __restrict__ out) {
@@ -58,6 +55,16 @@ __global__ void expand_permute_kernel(const __hip_bfloat16* __restrict__ src, in
 
 __global__ void build_block_rope_kernel(int t0, int n_b, int h, int w, int shift_s, int shift_t,
                                         float2* __restrict__ rope) {
+  const float inv_freq[8] = {
+      1.0f,
+      0.5623413251903491f,
+      0.31622776601683794f,
+      0.17782794100389228f,
+      0.1f,
+      0.05623413251903491f,
+      0.03162277660168379f,
+      0.01778279410038923f,
+  };
   const int tok_rows = n_b * h * w;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= (tok_rows + k_global) * k_rope_pairs) return;
@@ -72,9 +79,9 @@ __global__ void build_block_rope_kernel(int t0, int n_b, int h, int w, int shift
   if (axis == 0) coord = (float((t + shift_t) % k_block_t) + 0.5f) / float(k_block_t) * 2.f - 1.f;
   else if (axis == 1) coord = (float((y + shift_s) % k_window) + 0.5f) / float(k_window) * 2.f - 1.f;
   else coord = (float((x + shift_s) % k_window) + 0.5f) / float(k_window) * 2.f - 1.f;
-  const float angle = 2.f * std::numbers::pi_v<float> * coord * k_rope_inv_freq[freq_i];
+  const float angle = 2.f * std::numbers::pi_v<float> * coord * inv_freq[freq_i];
   float s = 0.f, c = 1.f;
-  __sincosf(angle, &s, &c);
+  sincosf(angle, &s, &c);
   rope[idx] = make_float2(c, s);
 }
 
@@ -83,6 +90,7 @@ __global__ void split_rms_rope_qkv_kernel(const __hip_bfloat16* __restrict__ qkv
                                           __hip_bfloat16* __restrict__ k_dst, __hip_bfloat16* __restrict__ v_dst) {
   const int rh = blockIdx.x;
   if (rh >= rows * k_heads) return;
+  __shared__ float s_val[64];
   const int lane = threadIdx.x, row = rh / k_heads, head = rh % k_heads;
   const __hip_bfloat16* base = qkv + std::size_t(row) * k_qkv_dim + std::size_t(head) * (3 * k_head_dim);
   const std::size_t dst_off = std::size_t(rh) * k_head_dim;
@@ -99,10 +107,9 @@ __global__ void split_rms_rope_qkv_kernel(const __hip_bfloat16* __restrict__ qkv
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffULL, ss, off);
     const float inv = rsqrtf(ss / float(k_head_dim) + k_dec_eps);
 
-    __shared__ float s_val[64];
     s_val[lane] = a * inv;
     s_val[lane + 32] = b * inv;
-    __syncwarp();
+    __syncthreads();
     float out_lo = s_val[lane], out_hi = s_val[lane + 32];
     if (lane < k_rope_pairs) {
       const float2 cs = rp[lane];
@@ -119,172 +126,147 @@ __global__ void split_rms_rope_qkv_kernel(const __hip_bfloat16* __restrict__ qkv
     }
     dst[lane] = __float2bfloat16_rn(out_lo);
     dst[lane + 32] = __float2bfloat16_rn(out_hi);
-    __syncwarp();
+    __syncthreads();
   }
 }
 
-__global__ void __launch_bounds__(128, 2)
+using namespace rocwmma;
+
+constexpr int kTileQ = 64;
+constexpr int kTileK = 32;
+constexpr int kAttnWarps = 4;
+constexpr float kAttnScale = 0.125f;  // 1 / sqrt(k_head_dim)
+
+__global__ void __launch_bounds__(kAttnWarps * 32)
 indexed_attn_kernel(const __hip_bfloat16* __restrict__ q_ring, const __hip_bfloat16* __restrict__ k_ring,
                     const __hip_bfloat16* __restrict__ v_ring, const int* __restrict__ q_idx,
                     const int* __restrict__ k_idx, const WindowDesc* __restrict__ descs,
                     const int* __restrict__ tile_win, const int* __restrict__ tile_q0, int total_tiles,
                     __hip_bfloat16* __restrict__ out_ring) {
-  namespace ptx = tela::attn::ptx;
-  constexpr int k_tile = 64;
-  constexpr int k_row_bytes = k_head_dim * 2;
-  constexpr int k_half_bytes = k_tile * k_row_bytes;
-  constexpr int k_stage_bytes = 2 * k_half_bytes;
-  constexpr float k_scale_log2 = 0.125f * 1.4426950408889634f;
-
-  const int tile = blockIdx.x, head = blockIdx.y;
+  const int tile = int(blockIdx.x), head = int(blockIdx.y);
   if (tile >= total_tiles) return;
-
   const WindowDesc desc = descs[tile_win[tile]];
   const int q0 = tile_q0[tile];
-  const int tid = threadIdx.x;
+  const int tid = int(threadIdx.x);
   const int warp = tid >> 5, lane = tid & 31;
-  const int gid = lane >> 2, t4 = lane & 3;
+  const int half = lane >> 4, col = lane & 15;
 
-  __shared__ __align__(128) unsigned char smem[2 * k_stage_bytes];
-  const std::uint32_t base = ptx::to_smem(smem);
+  __shared__ __align__(16) hip_bfloat16 smem_q[kTileQ][k_head_dim];
+  __shared__ __align__(16) hip_bfloat16 smem_k[kTileK][k_head_dim];
+  __shared__ __align__(16) hip_bfloat16 smem_v[kTileK][k_head_dim];
+  __shared__ __align__(16) hip_bfloat16 smem_p[kTileQ][kTileK];
 
-#pragma unroll
-  for (int it = 0; it < 4; ++it) {
-    const int idx = tid + it * 128;
-    const int r = idx >> 3, c = idx & 7;
+  // Gather the 64 query rows for this tile into shared memory.
+  for (int rep = 0; rep < 4; ++rep) {
+    const int idx = tid + rep * kAttnWarps * 32;
+    const int r = idx >> 3, vec = idx & 7;
     const int ql = q0 + r;
-    const bool valid = ql < desc.q_len;
-    const std::size_t off = valid ? (std::size_t(q_idx[desc.q_off + ql]) * k_heads + head) * k_head_dim + c * 8 : 0;
-    ptx::cp_async16_z(base + ptx::swizzle_xor8(r, c, k_row_bytes), q_ring + off, valid ? 16 : 0);
-  }
-  ptx::cp_commit();
-  ptx::cp_wait<0>();
-  __syncthreads();
-
-  std::uint32_t qa[4][4];
-  {
-    const int row_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
-    const int half = lane >> 4;
-#pragma unroll
-    for (int kc = 0; kc < 4; ++kc)
-      ptx::ldsm4(qa[kc], base + ptx::swizzle_xor8(warp * 16 + row_in_16, 2 * kc + half, k_row_bytes));
-  }
-  __syncthreads();
-
-  auto issue_kv = [&](int k0, int st) {
-    const std::uint32_t kbase = base + std::uint32_t(st * k_stage_bytes);
-    const std::uint32_t vbase = kbase + k_half_bytes;
-#pragma unroll
-    for (int it = 0; it < 4; ++it) {
-      const int idx = tid + it * 128;
-      const int r = idx >> 3, c = idx & 7;
-      const int kl = k0 + r;
-      const bool valid = kl < desc.k_len;
-      const std::size_t off = valid ? (std::size_t(k_idx[desc.k_off + kl]) * k_heads + head) * k_head_dim + c * 8 : 0;
-      const std::uint32_t sw = ptx::swizzle_xor8(r, c, k_row_bytes);
-      ptx::cp_async16_z(kbase + sw, k_ring + off, valid ? 16 : 0);
-      ptx::cp_async16_z(vbase + sw, v_ring + off, valid ? 16 : 0);
+    uint4 raw = make_uint4(0, 0, 0, 0);
+    if (ql < desc.q_len) {
+      const int qrow = q_idx[desc.q_off + ql];
+      raw = *reinterpret_cast<const uint4*>(
+          q_ring + (std::size_t(qrow) * k_heads + head) * k_head_dim + vec * 8);
     }
-  };
+    *reinterpret_cast<uint4*>(&smem_q[r][vec * 8]) = raw;
+  }
+  __syncthreads();
 
-  const int n_tiles = (desc.k_len + k_tile - 1) >> 6;
-  if (n_tiles > 0) issue_kv(0, 0);
-  ptx::cp_commit();
+  fragment<matrix_a, 16, 16, 16, hip_bfloat16, row_major> qf[4];
+  const hip_bfloat16* qbase = &smem_q[warp * 16][0];
+  for (int kk = 0; kk < 4; ++kk) load_matrix_sync(qf[kk], qbase + kk * 16, k_head_dim);
 
-  float o[8][4];
-#pragma unroll
-  for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
-  float m[2] = {-3e38f, -3e38f};
-  float l[2] = {0.f, 0.f};
+  fragment<accumulator, 16, 16, 16, float> o[4];
+  for (int n = 0; n < 4; ++n) fill_fragment(o[n], 0.f);
+  float m[8], l[8];
+  for (int i = 0; i < 8; ++i) m[i] = -INFINITY, l[i] = 0.f;
 
-  const int k_key_in_16 = (lane >> 4) * 8 + (lane & 7);
-  const int k_chunk_half = (lane >> 3) & 1;
-  const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
-  const int v_chunk_half = lane >> 4;
-
-#pragma unroll 1
-  for (int t = 0; t < n_tiles; ++t) {
-    const int cur = t & 1;
-    ptx::cp_wait<0>();
+  for (int kt = 0; kt < desc.k_len; kt += kTileK) {
+    // Gather K and V tiles cooperatively (indices resolve ring rows).
+    for (int rep = 0; rep < 4; ++rep) {
+      const int idx = tid + rep * kAttnWarps * 32;
+      const int which = idx >> 8;  // 0: K, 1: V (32 rows * 8 uint4 = 256 each)
+      const int sub = idx & 255;
+      const int r = sub >> 3, vec = sub & 7;
+      const int kl = kt + r;
+      uint4 raw = make_uint4(0, 0, 0, 0);
+      if (kl < desc.k_len) {
+        const int krow = k_idx[desc.k_off + kl];
+        const __hip_bfloat16* src = (which == 0 ? k_ring : v_ring) +
+                                    (std::size_t(krow) * k_heads + head) * k_head_dim + vec * 8;
+        raw = *reinterpret_cast<const uint4*>(src);
+      }
+      hip_bfloat16* dst = (which == 0 ? smem_k[r] : smem_v[r]);
+      *reinterpret_cast<uint4*>(dst + vec * 8) = raw;
+    }
     __syncthreads();
-    if (t + 1 < n_tiles) issue_kv((t + 1) * k_tile, cur ^ 1);
-    ptx::cp_commit();
 
-    const std::uint32_t kbase = base + std::uint32_t(cur * k_stage_bytes);
-    float s[8][4];
-#pragma unroll
-    for (int nt = 0; nt < 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
-#pragma unroll
-    for (int kc = 0; kc < 4; ++kc) {
-#pragma unroll
-      for (int nt2 = 0; nt2 < 4; ++nt2) {
-        std::uint32_t b[4];
-        ptx::ldsm4(b, kbase + ptx::swizzle_xor8(nt2 * 16 + k_key_in_16, 2 * kc + k_chunk_half, k_row_bytes));
-        ptx::mma_bf16(s[2 * nt2], qa[kc], b[0], b[1]);
-        ptx::mma_bf16(s[2 * nt2 + 1], qa[kc], b[2], b[3]);
-      }
-    }
-
-    const int k0 = t * k_tile;
-    if (k0 + k_tile > desc.k_len) {
-#pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
-        const int c0 = k0 + nt * 8 + 2 * t4;
-        if (c0 >= desc.k_len) s[nt][0] = s[nt][2] = -INFINITY;
-        if (c0 + 1 >= desc.k_len) s[nt][1] = s[nt][3] = -INFINITY;
-      }
-    }
-
-    ptx::online_softmax_rescale(s, k_scale_log2, m, l, o);
-
-    std::uint32_t pa[4][4];
-    float sum[2] = {0.f, 0.f};
-    const float ref0 = -m[0], ref1 = -m[1];
-#pragma unroll
-    for (int kk = 0; kk < 4; ++kk) ptx::pack_p_chunk<ptx::pack_f16>(s, kk, k_scale_log2, ref0, ref1, sum, pa[kk]);
-    l[0] += sum[0];
-    l[1] += sum[1];
-
-    auto bf16x2_to_f16x2 = [](std::uint32_t u) -> std::uint32_t {
-      const float2 f = __bfloat1622float2(*reinterpret_cast<const __hip_bfloat162*>(&u));
-      return ptx::pack_f16(f.x, f.y);
-    };
-    const std::uint32_t vbase = kbase + k_half_bytes;
-#pragma unroll
+    fragment<accumulator, 16, 16, 16, float> s[2];
+    fill_fragment(s[0], 0.f);
+    fill_fragment(s[1], 0.f);
     for (int kk = 0; kk < 4; ++kk) {
-#pragma unroll
-      for (int dp = 0; dp < 4; ++dp) {
-        std::uint32_t b[4];
-        ptx::ldsm4_t(b, vbase + ptx::swizzle_xor8(16 * kk + v_key_in_16, 2 * dp + v_chunk_half, k_row_bytes));
-        ptx::mma_f16(o[2 * dp], pa[kk], bf16x2_to_f16x2(b[0]), bf16x2_to_f16x2(b[1]));
-        ptx::mma_f16(o[2 * dp + 1], pa[kk], bf16x2_to_f16x2(b[2]), bf16x2_to_f16x2(b[3]));
+      for (int n = 0; n < 2; ++n) {
+        fragment<matrix_b, 16, 16, 16, hip_bfloat16, col_major> kb;
+        load_matrix_sync(kb, &smem_k[n * 16][kk * 16], k_head_dim);
+        mma_sync(s[n], qf[kk], kb, s[n]);
       }
     }
-  }
-  ptx::cp_wait<0>();
 
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    l[r] += __shfl_xor_sync(0xffffffffULL, l[r], 1);
-    l[r] += __shfl_xor_sync(0xffffffffULL, l[r], 2);
+    const int valid = (desc.k_len - kt) < kTileK ? (desc.k_len - kt) : kTileK;
+    const bool c0_valid = col < valid;
+    const bool c1_valid = col + 16 < valid;
+
+    fragment<matrix_a, 16, 16, 16, hip_bfloat16, row_major> pf[2];
+    float alpha[8];
+    for (int i = 0; i < 8; ++i) {
+      const float v0 = c0_valid ? s[0][i] : -INFINITY;
+      const float v1 = c1_valid ? s[1][i] : -INFINITY;
+      float tmax = fmaxf(v0, v1);
+      for (int off = 8; off > 0; off >>= 1) tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffULL, tmax, off));
+      const float tmax_scaled = tmax * kAttnScale;
+      const float new_m = fmaxf(m[i], tmax_scaled);
+      alpha[i] = (m[i] > -INFINITY) ? expf(m[i] - new_m) : 0.f;
+      const float p0 = c0_valid ? expf(v0 * kAttnScale - new_m) : 0.f;
+      const float p1 = c1_valid ? expf(v1 * kAttnScale - new_m) : 0.f;
+      float psum = p0 + p1;
+      for (int off = 8; off > 0; off >>= 1) psum += __shfl_xor_sync(0xffffffffULL, psum, off);
+      l[i] = l[i] * alpha[i] + psum;
+      m[i] = new_m;
+
+      const int rloc = warp * 16 + 2 * i + half;
+      smem_p[rloc][col] = hip_bfloat16(p0);
+      smem_p[rloc][col + 16] = hip_bfloat16(p1);
+    }
+
+    for (int n = 0; n < 4; ++n)
+      for (int i = 0; i < 8; ++i) o[n][i] *= alpha[i];
+    __syncwarp();
+
+    for (int kk = 0; kk < 2; ++kk) {
+      load_matrix_sync(pf[kk], &smem_p[warp * 16][kk * 16], kTileK);
+      for (int n = 0; n < 4; ++n) {
+        fragment<matrix_b, 16, 16, 16, hip_bfloat16, row_major> vb;
+        load_matrix_sync(vb, &smem_v[kk * 16][n * 16], k_head_dim);
+        mma_sync(o[n], pf[kk], vb, o[n]);
+      }
+    }
+    __syncthreads();
   }
-#pragma unroll
-  for (int rr = 0; rr < 2; ++rr) {
-    const int ql = q0 + warp * 16 + gid + 8 * rr;
+
+  for (int i = 0; i < 8; ++i) {
+    const int ql = q0 + warp * 16 + 2 * i + half;
     if (ql >= desc.q_len) continue;
     const int q_slot = q_idx[desc.q_off + ql];
-    const float inv = l[rr] > 0.f ? 1.f / l[rr] : 0.f;
-    __hip_bfloat16* dst = out_ring + (std::size_t(q_slot) * k_heads + head) * k_head_dim + 2 * t4;
-#pragma unroll
-    for (int nt = 0; nt < 8; ++nt) {
-      *reinterpret_cast<__hip_bfloat162*>(dst + nt * 8) =
-          __floats2bfloat162_rn(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
-    }
+    const float inv = l[i] > 0.f ? 1.f / l[i] : 0.f;
+    __hip_bfloat16* dst = out_ring + (std::size_t(q_slot) * k_heads + head) * k_head_dim;
+    for (int n = 0; n < 4; ++n)
+      dst[n * 16 + col] = __float2bfloat16_rn(o[n][i] * inv);
   }
 }
 
 __global__ void unpatchify_rgb_kernel(const __hip_bfloat16* __restrict__ patches, int n_lat, int h, int w, int pt,
                                       std::uint8_t* __restrict__ rgb_out) {
+  const float color_mean[3] = {-0.03f, -0.088f, -0.188f};
+  const float color_std[3] = {0.458f, 0.448f, 0.45f};
   const int img_h = h * k_patch, img_w = w * k_patch;
   const std::size_t total = std::size_t(n_lat * pt) * img_h * img_w;
   const std::size_t pix = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -297,12 +279,12 @@ __global__ void unpatchify_rgb_kernel(const __hip_bfloat16* __restrict__ patches
   std::uint8_t* out = rgb_out + pix * 3;
   for (int c = 0; c < 3; ++c) {
     const int col = (((c * pt + (pf % pt)) * k_patch + (py % k_patch)) * k_patch) + (px % k_patch);
-    const float v = fminf(fmaxf(__bfloat162float(pr[col]) * k_color_std[c] + k_color_mean[c], -1.f), 1.f);
+    const float v = fminf(fmaxf(__bfloat162float(pr[col]) * color_std[c] + color_mean[c], -1.f), 1.f);
     out[c] = std::uint8_t(min(max(int(rintf((v * 0.5f + 0.5f) * 255.f)), 0), 255));
   }
 }
 
-}
+}  // namespace
 
 void project_norm_params(const float* t_emb, const float* weight, const float* bias, float* out,
                          hipStream_t stream) {
@@ -339,7 +321,8 @@ void indexed_attend(const __hip_bfloat16* q_ring, const __hip_bfloat16* k_ring,
                     const WindowDesc* descs, const int* tile_win, const int* tile_q0,
                     int total_tiles, __hip_bfloat16* out_ring, hipStream_t stream) {
   if (total_tiles <= 0) return;
-  indexed_attn_kernel<<<dim3(total_tiles, k_heads), 128, 0, stream>>>(
+  const dim3 grid{unsigned(total_tiles), unsigned(k_heads)};
+  indexed_attn_kernel<<<grid, kAttnWarps * 32, 0, stream>>>(
       q_ring, k_ring, v_ring, q_idx, k_idx, descs, tile_win, tile_q0, total_tiles, out_ring);
   CUDA_CHECK(hipGetLastError());
 }
@@ -352,4 +335,4 @@ void unpatchify_rgb(const __hip_bfloat16* patches, int n_lat, int h, int w, int 
   CUDA_CHECK(hipGetLastError());
 }
 
-}
+}  // namespace tela::model::dwd

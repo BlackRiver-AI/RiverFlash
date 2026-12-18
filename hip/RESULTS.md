@@ -1,10 +1,107 @@
-# RiverFlash first native gfx1151 H3 Ref2VA render
+# RiverFlash native gfx1151 H3 renders
 
-Date: 2026-12-18
 Host: AMD Radeon 8060S Graphics (`gfx1151`), 112 GiB visible unified memory,
 ROCm core-10.0 / HIP 7.15 / clang 23 / rocWMMA 2.2.1.
+Date: 2026-12-18.
 
-## Command
+## Milestone 2: native pi-H3 1.5 DWD 2-step render (FL2VA base, no video VAE)
+
+### Command
+
+```bash
+TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 \
+/usr/bin/time -v ./hip/build/engine/rf_cli render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
+  --lora none \
+  --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
+  --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
+  --size 832x480 --frames 73 --audio generate --seed 42 \
+  --prompt @prompt.txt --preview off --spark off --qkv-chunk off \
+  -o riverflash_dwd2step_832x480_73f.mp4
+```
+
+Inputs:
+- Base: `minimax_h3_fl2va_pruned_int8_convrot.safetensors` (20.97 GB INT8 ConvRot FL2VA checkpoint).
+- DWD adapter: `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` (2.19 GB,
+  pi-H3 1.5 2-step DWD). The adapter's 73 DiT overlay weight overrides
+  (`blocks.*.adaln_proj`, `blocks.46..49` INT8 out/MLP replacements and
+  `final_layer.*`) were applied, and its 138 LoRA pairs on blocks 0..45
+  (`attn.out_proj`, `mlp.fc1`, `mlp.fc2`) were folded with seeded stochastic
+  ConvRot rounding. Log: `LoRAs ... 1.0 fold` (no skipped tensors),
+  `adapter_overlay applied 73 weight overrides`.
+- pi-Flow schedule: `--sampler piflow --steps 2 --shift 12/3` produced logged
+  `schedule source=--steps + --shift steps=2 shift=12/3 s0=(1.0000,1.0000)
+  s1=(0.8571,0.6000)`, i.e. video sigmas `[1.0, 6/7, 0.0]`.
+- Prompt/seed: same `prompt.txt` and seed 42 as the Ref2VA milestone (English
+  dialogue line `<d>[English] Hello there! It is so nice to meet you today!</d>`).
+
+### Measured execution
+
+| Metric | Value |
+|---|---|
+| Wall clock (`/usr/bin/time`) | `1:05.52` (65.52 s) |
+| Pipeline total | `64.97 s` |
+| DiT 2-step sampling | `56.15 s` |
+| DWD head load + decode + latent readback (`sample_ms - DiT`) | `3.65 s` (`59.80 - 56.15 s`) |
+| Audio VAE decode (`decode_ms`) | `0.22 s` |
+| Encode | `0.00 s` (prompt cache hit; no guides) |
+| Peak pipeline VRAM | `21.16 GiB` (`21408 MiB`) |
+| Max resident host RSS | `1,296,132 kB` (1.24 GB) |
+| DWD head | 8 layers, `int8_convrot`, `612.9 MiB` weights |
+| Final output size | `1,327,266 bytes` |
+| Output SHA-256 | `6f5c5adeb32ef1a3dbbe0a3d83a1f2d4c9296a64302c351472c63a33ee6bf499` |
+
+### Video VAE decode elimination
+
+The render log contains no video VAE load or decode:
+`dwd_head loaded SolH3DWDHead layers=8 format=int8_convrot weights_mib=612.9`,
+`decode dwd_head: SolH3DWDHead`, and `vae SolH3DWDHead`. The video decode scratch
+path is not entered when DWD output frames are present; only the audio VAE is
+decoded during the `decode` phase (`0.22 s`).
+
+### Output verification
+
+`ffprobe` / `ffmpeg` checks:
+- Video: `h264` High, `yuv420p`, `832x480`, `24/1` fps, `73` decoded frames,
+  duration `3.041667 s`, bitrate `3,268,842 bps`.
+- Audio: `aac` LC, `32000 Hz`, stereo, duration `3.042000 s`, bitrate
+  `204,871 bps`; decoded PCM peak `0.4746`, RMS `0.07722`
+  (L `0.07708`, R `0.07736`). Non-silent; speech activity starts at `0.218 s`
+  with a brief pause at `0.965-1.265 s`; high-pass (`>300 Hz`) RMS `-23.7 dB`.
+- A/V sync: video `3.0417 s`, audio `3.0420 s`, container `3.042 s`.
+- All 73 frames were extracted and inspected: no blank or corrupt frames
+  (frame mean brightness `103.67-111.03`, RGB std `61.92-64.89`); consistent
+  orange cartoon fox identity and blue background, animated waving paw and
+  speaking mouth, clean antialiased edges with no pixel artifacts or visible
+  DWD block seams (block boundaries at frames 18, 35, 52, 69). Mean adjacent
+  frame absolute pixel difference is `5.88`; maximum `29.38` at frame 8->9
+  during the rapid paw raise/expression change. Gentle background color drift
+  across the clip without flicker or discontinuity.
+
+### DWD kernel and schedule verification
+
+- `rf_dwd_smoke` (CPU oracle per kernel):
+  - `project_norm_params`: max_abs `0`
+  - `expand_permute`: `0` mismatches
+  - `build_block_rope`: max_abs `5.96e-08`
+  - `split_rms_rope_qkv`: max_abs `0`, `0` V mismatches
+  - `indexed_attend`: max_abs `0.00195312` with multi-query tiles, tail K
+    masking (`q_len=70, k_len=45` and `q_len=5, k_len=70`) and `0` stray writes
+  - `unpatchify_rgb`: max channel diff `0` for `pt=1` and `pt=4`
+- 4-step pi-H3 1.5 DWD adapter smoke run (320x512, 5 frames, seed 42,
+  `--sampler piflow --steps 4 --shift 12/3 --cfg 1.0 --audio generate`) also
+  completed: schedule `s0=(1.0000,1.0000) s1=(0.9677,0.8824)`, 73 overlay
+  overrides applied, `dwd_head loaded SolH3DWDHead layers=8
+  format=int8_convrot weights_mib=612.9`, `decode dwd_head: SolH3DWDHead`,
+  output H.264 320x512 5 frames + AAC 32 kHz stereo 0.20 s.
+
+## Milestone 1: native gfx1151 H3 Ref2VA render
+
+### Command
 
 ```bash
 TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 \
@@ -29,7 +126,7 @@ Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
   the upstream seeded stochastic ConvRot rounding. Six-step LCM schedule above
   is the documented Pika H3 Flex Ref2VA schedule.
 
-## Measured execution
+### Measured execution
 
 | Metric | Value |
 |---|---|
@@ -44,7 +141,7 @@ Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
 | Final output size | `361,713 bytes` |
 | Output SHA-256 | `3761c350af21d1f39d778e03164516243f0441b5aa8038233222b3d20c3889cc` |
 
-## Output verification
+### Output verification
 
 `ffprobe` / `ffmpeg` checks:
 - Video: `h264` High, `yuv420p`, `832x480`, `24/1` fps, `73` decoded frames,
@@ -67,11 +164,13 @@ Inputs (saved alongside the output in `/home/zardoz/riverflash-artifacts/`):
   `blocks.0.attn.qkv_proj.weight` `[21504,5376]` M=1 max_rel `0.00274`.
 - `rf_attn_smoke`: H3 dense full non-causal attention max_abs `0.00159`,
   max_rel `0.574`; difference vs a causal reference `1.03` proving non-causal.
+- `rf_dwd_smoke`: all 7 DWD kernels match CPU; indexed window attention
+  max_abs `0.00195`; see Milestone 2 above.
 - Benchmarks on gfx1151: hipBLAS INT8 GEMM ~`40 TFLOPS`; rocWMMA H3 attention
   ~`8.4 TFLOPS`/layer at 9457 rows / 56 heads.
 
 ## Unsupported paths in this milestone
 
 Fail loudly: Spark attention, KV reuse, chunked QKV, runtime `:branch` LoRA,
-INT4/W4A8/NVFP4 paths, INT4 calibration, DWD head, TAE preview, BF16 latent
-upscaler conv3d, and non-H3 model families.
+INT4/W4A8/NVFP4 paths, INT4 calibration, TAE preview, BF16 latent upscaler
+conv3d, and non-H3 model families.

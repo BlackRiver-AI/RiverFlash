@@ -30,11 +30,11 @@ file(GLOB_RECURSE RF_KERNEL_SOURCES CONFIGURE_DEPENDS
   ${RF_ENGINE_SRC}/kernels/attn/attn_helpers_hip.cpp
   ${RF_ENGINE_SRC}/kernels/common/l2_hip.cpp
 )
-# Not ported yet (P1/P2 or pending VAE/TAE/DWD kernel work): keep out of the default build.
-list(FILTER RF_KERNEL_SOURCES EXCLUDE REGEX "models/h3/kernels/(tae|dwd_kernels|video_vae_w4a4|video_vae_attn)\\.cu$")
+# Not ported yet (P1/P2 or pending VAE/TAE kernel work): keep out of the default build.
+list(FILTER RF_KERNEL_SOURCES EXCLUDE REGEX "models/h3/kernels/(tae|video_vae_w4a4|video_vae_attn)\\.cu$")
 set_source_files_properties(${RF_KERNEL_SOURCES} PROPERTIES LANGUAGE HIP)
 add_library(rf_kernels STATIC ${RF_KERNEL_SOURCES})
-target_include_directories(rf_kernels PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} /opt/rocm/core-10.0/include /opt/rocm/core-10.0/include/hipblaslt)
+target_include_directories(rf_kernels PUBLIC ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE} /opt/rocm/core-10.0/include /opt/rocm/core-10.0/include/hipblaslt)
 target_compile_options(rf_kernels PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>
 )
@@ -95,6 +95,12 @@ target_include_directories(rf_flash_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_I
 target_compile_options(rf_flash_smoke PRIVATE
   $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
 target_link_libraries(rf_flash_smoke PRIVATE rf_kernels rf_core rf_backend hip::device)
+
+add_executable(rf_dwd_smoke tests/dwd_smoke.hip)
+target_include_directories(rf_dwd_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY} ${ROCWMMA_INCLUDE})
+target_compile_options(rf_dwd_smoke PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-command-line-argument -include ${RF_COMPAT}>)
+target_link_libraries(rf_dwd_smoke PRIVATE rf_kernels rf_core hip::device)
 
 add_executable(rf_conv_smoke tests/conv_smoke.hip)
 target_include_directories(rf_conv_smoke PRIVATE ${RF_ENGINE_SRC} ${RF_ENGINE_INC} ${RF_THIRD_PARTY})
@@ -166,7 +172,7 @@ set(RF_HOST_SOURCES
   ${RF_ENGINE_SRC}/models/h3/latent_upscaler.cpp
   ${RF_ENGINE_SRC}/models/h3/image_vae.cpp
   ${RF_ENGINE_SRC}/models/h3/tae_stub.cpp
-  ${RF_ENGINE_SRC}/models/h3/dwd_stub.cpp
+  ${RF_ENGINE_SRC}/models/h3/dwd_head.cpp
   ${RF_ENGINE_SRC}/models/qwen3vl/qwen3vl.cpp
   ${RF_ENGINE_SRC}/models/qwen3vl/weights.cpp
   ${RF_ENGINE_SRC}/models/qwen3vl/tokens.cpp

@@ -22,10 +22,12 @@ cmake --build hip/build -j
 ./hip/build/engine/rf_conv_smoke
 ./hip/build/engine/rf_linear_smoke
 ./hip/build/engine/rf_attn_smoke
+./hip/build/engine/rf_dwd_smoke
 ```
 
-The first complete native H3 Ref2VA render (832x480, 73 frames, synchronized
-32 kHz stereo audio) is documented in [RESULTS.md](RESULTS.md).
+Two complete native H3 renders are documented in [RESULTS.md](RESULTS.md):
+the Ref2VA 6-step video-VAE run and the FL2VA + pi-H3 1.5 2-step DWD run
+(832x480, 73 frames, synchronized 32 kHz stereo audio, no video VAE decode).
 
 Current output:
 
@@ -51,11 +53,12 @@ SMOKE OK
 | `i8_rowwise_gemm` | rocWMMA INT8 16x16x32 WMMA + per-row scales, bf16 output | `rf_convrot_smoke`: max_rel 0.0033 |
 | `tela::linear` INT8 ConvRot + BF16 | hipBLAS INT8 GEMM (`HIPBLAS_COMPUTE_32I`) + fused dequant/bias epilogue; BF16 via rocWMMA; seeded stochastic ConvRot rounding for LoRA fold | `rf_linear_smoke`: int8 out_rel 0.00344; real H3 `blocks.0.attn.qkv_proj` max_rel 0.00274; hipBLAS INT8 ≈40 TFLOPS on gfx1151 |
 | H3 DiT dense attention | rocWMMA bf16 flash attention (128 query rows/block, 32-key tiles, online softmax), full non-causal, exact QK RMSNorm + packed bf16 RoPE | `rf_attn_smoke`: max_abs 0.00159; causal reference differs by 1.03; ≈8.4 TFLOPS/layer at 9457 rows / 56 heads |
+| H3 pi-H3 1.5 DWD head | native HIP projection/expand/RoPE/QKV-split/unpatchify + rocWMMA indexed window attention (64 query rows/block, 32-key tiles, online softmax); FL2VA base + pi-H3 2/4-step adapter overlay/LoRA fold; 8-layer INT8/BF16 pixel refiner; bypasses video VAE decode | `rf_dwd_smoke`: all 7 kernels match CPU; indexed attention max_abs `0.00195` with tail masking and multi-tile queries; 832x480 73-frame 2-step render verified (see RESULTS.md) |
 | `flash::attend` | HIP flash attention for Qwen3-VL / video VAE: GQA, causal/full, segments, prefix KV, key_bias, QK RMSNorm/RoPE, head_dim 64/72/128 | `rf_flash_smoke`: max_abs ≈0.0019 across all modes, prefix KV exact |
 | conv3d | HIP im2col + hipBLAS GEMM/exact int32 epilogue; FP16 & INT8 ConvRot weight preparation | `rf_conv_smoke`: fp16 max_abs 0.00191, int8_rot max_abs 0.00257 |
 | Video VAE kernels | ported patch/quant kernels, BF16 attention via `flash::attend`, encoder/decoder wired | used in verified end-to-end render |
 | Audio VAE | conv1d/audio_vae kernels + hipBLAS dense GEMM | decoded synchronized 32 kHz stereo AAC in verified render |
-| Full host engine + CLI | all `nn`, `models/h3`, `models/qwen3vl`, `plan`, `lora` fold, `engine`, `apps/tela` compiled as HIP; `rf_cli render` produces MP4 | complete Ref2VA run verified (see RESULTS.md) |
+| Full host engine + CLI | all `nn`, `models/h3`, `models/qwen3vl`, `plan`, `lora` fold, `engine`, `apps/tela` compiled as HIP; `rf_cli render` produces MP4 | complete Ref2VA video-VAE run and pi-H3 1.5 DWD 2-step run verified (see RESULTS.md) |
 
 ## Port map
 
@@ -71,7 +74,7 @@ in this order:
 4. **Attention** (`src/kernels/attn`): replace `mma.sync`/`ldmatrix`/PTX with
    gfx1151 WMMA plus a wave32 online-softmax flash attention.
 5. **H3 models** (`src/models/h3`): DiT, Qwen3-VL encoder, video/audio VAEs,
-   DWD head, pipeline.
+   DWD head (ported), pipeline.
 6. **NVFP4 / `_120a`**: not applicable to gfx1151. These Blackwell-only paths
    are excluded; INT8/W4A8/bf16 cover the P0/P1 checkpoints.
 
@@ -103,15 +106,37 @@ See [RESULTS.md](RESULTS.md) for the exact command, measurements, hashes and
 verification details. The generated MP4 (`.gitignore`d) is kept outside the git
 tree at `/home/zardoz/riverflash-artifacts/riverflash_ref2va_832x480_73f.mp4`.
 
+## Verified end-to-end render (native gfx1151 pi-H3 1.5 DWD, no video VAE)
+
+`rf_cli render` completed a real 2-step pi-Flow DWD generation from the local
+FL2VA INT8 ConvRot base and the local pi-H3 1.5 2-step DWD adapter (73 applied
+weight overrides + folded LoRAs), bypassing the video VAE decoder entirely:
+
+- `832x480`, H.264 High/yuv420p, `24 fps`, `73` frames, `3.041667 s`
+- AAC-LC `32000 Hz` stereo, `3.042 s`, non-silent (RMS `0.0772`, peak `0.4746`)
+- Wall time `1:05.52` (65.52 s); pipeline `64.97 s`; DiT 2-step `56.15 s`;
+  DWD head path + latent readback `3.65 s`; audio decode `0.22 s`
+- Peak pipeline VRAM `21.16 GiB`; max host RSS `1.24 GB`
+- No video VAE load or decode occurred (`decode dwd_head: SolH3DWDHead`)
+- Visually inspected: consistent orange cartoon fox, waving paw and talking
+  mouth motion, clean frames, no blank/corrupt frames or visible block seams
+
+The 4-step pi-H3 1.5 DWD adapter was also smoke-tested end-to-end (320x512,
+5 frames, piflow 4-step schedule, synchronized audio). See
+[RESULTS.md](RESULTS.md) for exact commands, kernel checks, measurements and
+verification details.
+
 ## Explicitly unsupported on gfx1151 (fail-fast)
 
 These paths are not silently emulated; they throw a clear error if requested:
 Spark routed/listed attention, KV reuse, chunked QKV attention (`--qkv-chunk`),
 runtime `:branch` LoRA adapters (folded LoRA works), INT4/W4A8/NVFP4 DiT and
-video-VAE paths, INT4 calibration/quantisation, DWD head, TAE preview decoder,
-BF16 latent upscaler conv3d, and auxiliary model families (SeedVR2, RelayVSR,
+video-VAE paths, INT4 calibration/quantisation, TAE preview decoder, BF16
+latent upscaler conv3d, and auxiliary model families (SeedVR2, RelayVSR,
 Ideogram 4.6). Use `--spark off --qkv-chunk off --lora <file>:1.0:fold` and the
-INT8/INT8-ConvRot checkpoints for the verified dense path.
+INT8/INT8-ConvRot checkpoints for the verified dense path; DWD decoding uses
+`--dwd-adapter <pi_h3_1_5_*step_dwd_adapter.safetensors>` on the compatible
+FL2VA base.
 
 ## Notes
 
