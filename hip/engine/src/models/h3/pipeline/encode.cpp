@@ -802,6 +802,14 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
                           need_guide_clip_audio || need_canvas_audio;
   codecs.check_required(need_video_enc, !skip_decode && !use_dwd && !need_image_dec && !s.eff_pack.is_lock_video,
                         need_image_dec, need_audio);
+  if (use_dwd) {
+    const int refs = int(std::count_if(s.geometry.sheets.begin(), s.geometry.sheets.end(),
+                                       [](const engine::SheetGeometry& sh) { return !sh.is_prompt_only; }));
+    if (refs > 0)
+      log("dwd_adapter", std::format("conditioning=ref2va refs={} dit=checkpoint video_vae_encoder=used "
+                                     "video_vae_decoder=bypass",
+                                     refs));
+  }
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
 

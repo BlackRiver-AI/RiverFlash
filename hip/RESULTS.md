@@ -4,7 +4,85 @@ Host: AMD Radeon 8060S Graphics (`gfx1151`), 112 GiB visible unified memory,
 ROCm core-10.0 / HIP 7.15 / clang 23 / rocWMMA 2.2.1.
 Date: 2026-12-18.
 
-## Milestone 2: native pi-H3 1.5 DWD 2-step render (FL2VA base, no video VAE)
+## Milestone 3: hybrid FL2VA DiT + true Ref2VA conditioning + pi-H3 1.5 DWD 2-step
+
+This run retains the FL2VA DiT checkpoint and supplies real H3 Ref2VA
+conditioning via `--ref` (reference-image VAE latent tokens plus Qwen3-VL
+vision prompt tokens). Conditioning mode is input-driven and independent of
+the DiT checkpoint type; the checkpoint is never swapped to Ref2VA.
+
+### Command
+
+```bash
+TELA_MODELS=/home/zardoz/riverflash-models TELA_OFFLINE=1 TELA_OVERWRITE=1 \
+/usr/bin/time -v ./hip/build/engine/rf_cli render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 \
+  --lora none \
+  --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
+  --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
+  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
+  --plato-key /home/zardoz/riverflash-models/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors \
+  --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
+  --ref ref_character.png \
+  --size 832x480 --frames 73 --audio generate --seed 42 \
+  --prompt @prompt.txt --preview off --spark off --qkv-chunk off \
+  -o riverflash_dwd2step_ref2va_832x480_73f.mp4
+```
+
+Conditioning / checkpoint evidence from the render log:
+- `weights minimax_h3_fl2va_pruned_int8_convrot | 19.5 GiB resident (50/50)`
+  (FL2VA DiT retained; no Ref2VA checkpoint substitution).
+- `dwd_adapter conditioning=ref2va refs=1 dit=checkpoint
+  video_vae_encoder=used video_vae_decoder=bypass`.
+- `sheet_ms=370.6`: reference image encoded to latent tokens through the
+  video VAE encoder (`kind=ref_img`). `sheet=miss` confirms a fresh sheet
+  encode; the cached prompt hit (`prompt_cache=hit`) is keyed by the exact
+  reference pixels and clip.
+- Layout rows increased from `9081` (prompt-only DWD) to `9601` including the
+  reference tokens; the adapter still applied `73 weight overrides` and folded
+  LoRAs.
+- `decode dwd_head: SolH3DWDHead`, `vae SolH3DWDHead`; no video VAE decoder
+  load/decode (`video_vae_decoder=bypass`).
+- Multiple-reference support verified with a 320x512, 5-frame, 2-step DWD smoke
+  run using two `--ref` images (`refs=2`, synchronized audio, direct DWD
+  output).
+
+### Measured execution
+
+| Metric | Value |
+|---|---|
+| Wall clock (`/usr/bin/time`) | `1:12.49` (72.49 s) |
+| Pipeline total | `71.99 s` |
+| DiT 2-step sampling | `62.49 s` |
+| DWD head load + decode + latent readback (`sample_ms - DiT`) | `3.79 s` (`66.282 - 62.49 s`) |
+| Reference sheet encode (video VAE encoder) | `0.37 s` (`sheet_ms=370.6`; total encode `0.42 s`) |
+| Audio VAE decode (`decode_ms`) | `0.23 s` |
+| Peak pipeline VRAM | `21.44 GiB` (`21463 MiB`) |
+| Max resident host RSS | `1,300,704 kB` (1.30 GB) |
+| Final output size | `448,922 bytes` |
+| Output SHA-256 | `282b71f8e5e7a1ad5bf9c6f9e77a6522b872b8511f93a12c6b1b5db615200aa7` |
+
+### Output verification
+
+`ffprobe` / `ffmpeg` checks:
+- Video: `h264` High, `yuv420p`, `832x480`, `24/1` fps, `73` decoded frames,
+  duration `3.041667 s`, bitrate `970,607 bps`.
+- Audio: `aac` LC, `32000 Hz`, stereo, `3.042000 s`, bitrate `192,901 bps`;
+  decoded PCM peak `0.5699`, RMS `0.08583` (L `0.08603`, R `0.08562`).
+  Non-silent; speech activity starts at `0.257 s` with a pause at
+  `0.946-1.186 s`.
+- A/V sync: video `3.0417 s`, audio `3.0420 s`, container `3.042 s`.
+- All 73 frames extracted and inspected: flat-vector orange fox character,
+  dark outline, pink inner ears, cream muzzle, dark blue-to-purple background
+  and composition match `ref_character.png` (distinct from the prompt-only
+  FL2VA DWD render). Frames show clean edges, no blank/corrupt frames, and
+  animated paw wave + mouth speech motion. Mean brightness `71.25-72.57`,
+  RGB std `55.91-57.04`; mean adjacent-frame pixel difference `1.97`, max
+  `8.95` at frame 32->33; DWD block boundaries (frames 18, 35, 52, 69) show no
+  visible seams or flicker.
+
+## Milestone 2: native pi-H3 1.5 DWD 2-step render (FL2VA base, prompt-only, no video VAE)
 
 ### Command
 
@@ -98,6 +176,10 @@ decoded during the `decode` phase (`0.22 s`).
   overrides applied, `dwd_head loaded SolH3DWDHead layers=8
   format=int8_convrot weights_mib=612.9`, `decode dwd_head: SolH3DWDHead`,
   output H.264 320x512 5 frames + AAC 32 kHz stereo 0.20 s.
+- 2-step multi-reference smoke run (320x512, 5 frames, seed 42, two
+  `--ref` images, FL2VA base + DWD 2-step adapter): `refs=2`, video VAE
+  encoder used, video VAE decoder bypassed, H.264 320x512 5 frames + AAC
+  32 kHz stereo 0.20 s.
 
 ## Milestone 1: native gfx1151 H3 Ref2VA render
 

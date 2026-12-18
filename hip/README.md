@@ -126,6 +126,35 @@ The 4-step pi-H3 1.5 DWD adapter was also smoke-tested end-to-end (320x512,
 [RESULTS.md](RESULTS.md) for exact commands, kernel checks, measurements and
 verification details.
 
+## Verified hybrid render (FL2VA DiT + true Ref2VA conditioning + pi-H3 DWD)
+
+`rf_cli render` also completed a reference-conditioned hybrid render while
+retaining the **FL2VA** DiT checkpoint (no checkpoint substitution):
+
+- `--checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors`
+- `--ref ref_character.png` — true H3 Ref2VA conditioning: both Qwen3-VL vision
+  prompt tokens and a video-VAE-encoded reference latent segment
+  (`kind=ref_img`), plus the same path supports multiple `--ref` images
+  (two-reference smoke run verified)
+- `--dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` (73
+  weight overrides + folded LoRAs), `--lora none`
+- pi-Flow `--steps 2 --shift 12/3 --cfg 1.0`, direct pixel DWD decode, native
+  32 kHz stereo audio generation
+
+Result: `832x480`, H.264 High, `73` frames, `24 fps`, `3.041667 s`; AAC-LC
+`32000 Hz` stereo `3.042 s` non-silent (RMS `0.0858`, peak `0.5699`).
+Wall `1:12.49` (pipeline `71.99 s`; DiT `62.49 s`; DWD head path `3.79 s`;
+encode `0.42 s`; audio decode `0.23 s`; peak VRAM `21.44 GiB`; max RSS
+`1.30 GB`; output `448,922 bytes`; SHA-256
+`282b71f8e5e7a1ad5bf9c6f9e77a6522b872b8511f93a12c6b1b5db615200aa7`).
+The reference image was encoded through the video VAE **encoder** only; the
+video VAE decoder was never loaded or executed on the DWD path
+(`dwd_adapter conditioning=ref2va refs=1 dit=checkpoint
+video_vae_encoder=used video_vae_decoder=bypass`, `decode dwd_head:
+SolH3DWDHead`, `vae SolH3DWDHead`). The generated flat-vector orange fox,
+background and waving/talking motion closely match `ref_character.png`
+(unlike the prompt-only FL2VA DWD render).
+
 ## Explicitly unsupported on gfx1151 (fail-fast)
 
 These paths are not silently emulated; they throw a clear error if requested:
