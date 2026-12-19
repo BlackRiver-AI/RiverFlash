@@ -299,6 +299,52 @@ def normalize_job(entry: dict) -> dict:
     receipt = entry.get("receipt") if isinstance(entry.get("receipt"), dict) else {}
     compilation = entry.get("compilation") if isinstance(entry.get("compilation"), dict) else None
     contract = entry.get("duration_contract") if isinstance(entry.get("duration_contract"), dict) else None
+    values = entry.get("values") if isinstance(entry.get("values"), dict) else {}
+    render = entry.get("render") if isinstance(entry.get("render"), dict) else {}
+    plan = render.get("riverFlashProduction") if isinstance(render.get("riverFlashProduction"), dict) else None
+    superprompt_enabled = values.get("superprompt") is True or values.get("superprompt") == "true"
+    compile_ms = None
+    if compilation:
+        timing = compilation.get("timing") if isinstance(compilation.get("timing"), dict) else None
+        if isinstance(timing.get("compile_ms"), (int, float)):
+            compile_ms = timing["compile_ms"]
+    riverflash_production = None
+    if plan:
+        plan_segments = plan.get("segments") if isinstance(plan.get("segments"), list) else []
+        total = plan.get("segment_count") if isinstance(plan.get("segment_count"), (int, float)) else None
+        riverflash_production = {
+            "mode": plan.get("mode"),
+            "enabled": True,
+            "requested_total_seconds": plan.get("requested_total_seconds"),
+            "segment_requested_seconds": plan.get("segment_requested_seconds"),
+            "segment_count": total,
+            "completed_segments": len(plan_segments),
+            "segment_progress": f"Segment {len(plan_segments)}/{total}" if total else None,
+            "assembled_frames": plan.get("assembled_frames"),
+            "assembled_seconds": plan.get("assembled_seconds"),
+            "assembly": plan.get("assembly") if isinstance(plan.get("assembly"), dict) else None,
+            "segments": [
+                {
+                    "index": row.get("index"),
+                    "history_id": row.get("history_id"),
+                    "file": row.get("file"),
+                    "requested_segment_seconds": row.get("requested_segment_seconds"),
+                    "planned_frames": row.get("planned_frames"),
+                    "actual_seconds": row.get("actual_seconds"),
+                    "actual_frames": row.get("actual_frames"),
+                    "engine_revision": row.get("engine_revision"),
+                    "status": row.get("status"),
+                }
+                for row in plan_segments if isinstance(row, dict)
+            ],
+        }
+    elif superprompt_enabled:
+        riverflash_production = {
+            "enabled": True,
+            "requested_total_seconds": values.get("duration") if isinstance(values.get("duration"), (int, float)) else None,
+            "segment_requested_seconds": values.get("segment_duration") if isinstance(values.get("segment_duration"), (int, float)) else None,
+            "segment_count": values.get("segment_count") if isinstance(values.get("segment_count"), (int, float)) else None,
+        }
     return {
         "id": entry.get("id"),
         "app": classification["app"],
@@ -328,6 +374,13 @@ def normalize_job(entry: dict) -> dict:
         "prompt_sha256": (receipt.get("inputs", {}).get("prompt_sha256") if isinstance(receipt.get("inputs"), dict) else None)
             or ((receipt.get("parameters", {}) or {}).get("prompt_sha256") if isinstance(receipt.get("parameters"), dict) else None),
         "has_log": bool(receipt.get("logs")) or classification["engine_kind"] == "h3-dwd" or classification["engine_kind"] == "relayvsr",
+        "superprompt_enabled": superprompt_enabled,
+        "total_duration_seconds": values.get("duration") if isinstance(values.get("duration"), (int, float)) else None,
+        "segment_duration_seconds": values.get("segment_duration") if isinstance(values.get("segment_duration"), (int, float)) else None,
+        "segment_count": plan.get("segment_count") if plan and isinstance(plan.get("segment_count"), (int, float))
+            else (values.get("segment_count") if isinstance(values.get("segment_count"), (int, float)) else None),
+        "superprompt_compile_ms": compile_ms,
+        "riverflash_production": riverflash_production,
     }
 
 
@@ -389,6 +442,20 @@ def stage_timings(entry: dict, classification: dict) -> dict:
                 "seconds": round(seconds / 1000.0, 3) if isinstance(seconds, (int, float)) else None,
                 "kind": "history_node",
                 "source": node.get("source"),
+            })
+    # A SuperPrompt production records its one-time compilation on the parent receipt; show it
+    # next to the recorded production wall time so total generation time stays auditable.
+    compile_ms = timing_block.get("superprompt_compile_ms")
+    if isinstance(compile_ms, (int, float)):
+        stages.append({
+            "key": "superprompt_compile_ms", "label": "SuperPrompt compilation (one per production)",
+            "seconds": round(float(compile_ms) / 1000.0, 3), "kind": "compile",
+        })
+        wall = timing_block.get("wall_ms")
+        if isinstance(wall, (int, float)):
+            stages.append({
+                "key": "wall_ms", "label": "Recorded production wall time",
+                "seconds": round(float(wall) / 1000.0, 2), "kind": "wall",
             })
     if not stages and timing_block.get("wall_ms"):
         stages.append({
@@ -802,6 +869,7 @@ class ConsoleService:
             "error": entry.get("error"),
             "production": entry.get("production"),
             "lineage": entry.get("lineage"),
+            "superprompt_production": normalized.get("riverflash_production"),
         }
 
     def cancel_job(self, job_id: str) -> dict:

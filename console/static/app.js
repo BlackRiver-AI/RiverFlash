@@ -929,7 +929,23 @@
     const refsCard = h("div", { class: "card", dataset: { panelKey: "prompt-references" } },
       h("h3", { text: "References in conditioning order" }), refsList, refsEmpty);
 
-    panel.append(briefCard, compiledCard, compilerCard, refsCard);
+    const productionRows = createKvTable([
+      { key: "mode", label: "Production mode" },
+      { key: "total", label: "Total duration (s)" },
+      { key: "segment", label: "Segment duration (s)" },
+      { key: "count", label: "Segments" },
+      { key: "compile", label: "SuperPrompt compilation" },
+      { key: "assembled", label: "Assembled film" },
+    ]);
+    const productionProgress = h("div", { class: "muted" });
+    const productionList = h("div", { class: "timings-list" });
+    const productionEmpty = h("div", { class: "empty-mini",
+      text: "This run is not a SuperPrompt production. One creative brief compiled into ordered native segments appears here." });
+    const productionCard = h("div", { class: "card", dataset: { panelKey: "prompt-production" } },
+      h("h3", { text: "SuperPrompt multi-segment production" }), productionRows.el,
+      productionProgress, productionList, productionEmpty);
+
+    panel.append(productionCard, briefCard, compiledCard, compilerCard, refsCard);
 
     copyButtonHandler(briefCopy, () => state.detail?.compilation?.brief || "");
     copyButtonHandler(compiledCopy, () => {
@@ -938,6 +954,7 @@
     });
 
     promptRefs = {
+      productionCard, productionRows: productionRows.refs, productionProgress, productionList, productionEmpty,
       briefCard, briefHash, briefBox,
       compiledCard, compiledTitle, compiledHint, compiledBox,
       compilerRows: compilerRows.refs, compilerCard, compilerEmpty,
@@ -951,6 +968,56 @@
     const prompt = detail.compiled_prompt || detail.brief || "";
     const compiler = comp?.compiler;
     const model = comp?.model;
+    // SuperPrompt multi-segment production: plan, one-time compilation, segment progress,
+    // individual segment outputs and the final assembled film.
+    const production = detail.superprompt_production;
+    setHidden(refs.productionCard, !production);
+    if (production) {
+      setText(refs.productionRows.mode, production.mode === "superprompt-multi-segment"
+        ? "SuperPrompt multi-segment (native RiverFlash)" : production.mode || "—");
+      setText(refs.productionRows.total, production.requested_total_seconds ?? "—");
+      setText(refs.productionRows.segment, production.segment_requested_seconds ?? "—");
+      setText(refs.productionRows.count, production.segment_count ?? "—");
+      const compileMs = detail.job?.superprompt_compile_ms;
+      setText(refs.productionRows.compile, compileMs !== null && compileMs !== undefined
+        ? `${compileMs} ms — one compilation for the whole production` : "—");
+      const assembly = production.assembly;
+      setText(refs.productionRows.assembled, assembly && assembly.seconds !== null && assembly.seconds !== undefined
+        ? `${Number(assembly.seconds).toFixed(3)} s · ${assembly.frames ?? "?"} frames · ${assembly.audio ? "native audio preserved" : "no audio"}`
+        : "—");
+      setText(refs.productionProgress, production.segment_progress
+        ? `${production.segment_progress} rendered · ordered lossless assembly` : "");
+      setHidden(refs.productionProgress, !production.segment_progress);
+      const segments = Array.isArray(production.segments) ? production.segments : [];
+      const segmentPrompts = Array.isArray(comp?.compiled_prompts) ? comp.compiled_prompts : [];
+      reconcileKeyed(refs.productionList, segments,
+        (segment, index) => `segment|${segment.index ?? index}|${segment.history_id ?? ""}`,
+        () => {
+          const heading = h("b");
+          const stats = h("div", { class: "muted" });
+          const view = h("button", { class: "mini", type: "button", text: "View segment run" });
+          const details = h("details");
+          const summary = h("summary", { text: "Native segment prompt" });
+          const promptBox = h("div", { class: "prompt-box" });
+          details.append(summary, promptBox);
+          const row = h("div", { class: "timing-row" }, h("div", {}, heading, stats), view, details);
+          row._refs = { heading, stats, view, promptBox };
+          return row;
+        },
+        (row, segment, index) => {
+          setText(row._refs.heading, `Segment ${segment.index ?? index + 1}`);
+          const actual = segment.actual_seconds !== null && segment.actual_seconds !== undefined
+            ? `${Number(segment.actual_seconds).toFixed(3)} s actual` : "pending";
+          setText(row._refs.stats, `requested ${segment.requested_segment_seconds ?? "?"} s · ${actual} · ${segment.planned_frames ?? "?"} planned frames`
+            + (segment.engine_revision ? ` · engine ${String(segment.engine_revision).slice(0, 8)}` : ""));
+          const historyId = segment.history_id;
+          row._refs.view.disabled = !historyId;
+          row._refs.view.onclick = historyId ? () => { void selectJob(historyId); } : null;
+          setText(row._refs.promptBox, segmentPrompts[index] || "(segment prompt not recorded)");
+        });
+      setHidden(refs.productionList, segments.length === 0);
+      setHidden(refs.productionEmpty, segments.length > 0);
+    }
     setHidden(refs.briefCard, !comp);
     if (comp) {
       setText(refs.briefHash, `Submitted brief · SHA-256 ${comp.brief_sha256 || ""}`);

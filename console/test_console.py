@@ -141,6 +141,75 @@ def running_entry():
     }
 
 
+PRODUCTION_ID = "20261219-101500000-prod1"
+
+
+def production_entry():
+    """One 60 s brief compiled once into four ordered 15 s native segments (362 frames each)."""
+    segments = [
+        {"index": i, "history_id": f"20261219-10150000{i:02d}-seg{i}", "file": "out-01.mp4",
+         "prompt_sha256": str(i) * 64, "prompt_chars": 400 + i,
+         "requested_segment_seconds": 15, "planned_frames": 362, "planned_seconds": 15.083333333333334,
+         "actual_seconds": 15.083333333333334, "actual_frames": 362,
+         "engine_revision": "c827ff97905e2bd7b22d1dd7cd318e45d62cd7cb", "status": "succeeded"}
+        for i in (1, 2, 3, 4)
+    ]
+    return {
+        "id": PRODUCTION_ID, "app": "h3-fl2va-riverflash", "status": "succeeded",
+        "created": "2026-12-19T10:15:00.000Z", "started": "2026-12-19T10:15:02.000Z",
+        "finished": "2026-12-19T10:26:00.000Z", "seconds": 658.0, "total": 660.0,
+        "values": {"backend": "riverflash", "prompt": "One 60-second brief.", "duration": 60,
+                   "superprompt": True, "segment_duration": 15, "segment_count": 4},
+        "inputs": [],
+        "outputs": [{"type": "video", "file": "out-01.mp4", "name": "final.mp4"}],
+        "error": None,
+        "render": {"riverFlashProduction": {
+            "mode": "superprompt-multi-segment",
+            "requested_total_seconds": 60, "episode_seconds": 60,
+            "segment_requested_seconds": 15, "segment_frames": 362, "segment_seconds": 15.083333333333334,
+            "segment_count": 4, "completed_segments": 4, "final_clip_remaining_seconds": 14.75,
+            "assembled_frames": 1448, "assembled_seconds": 60.333333333333336,
+            "assembly": {"mode": "concat-copy", "frames": 1448, "seconds": 60.333333333333336,
+                         "width": 928, "height": 544, "fps": 24, "audio": True, "format": "mov,mp4,m4a,3gp,3g2,mj4"},
+            "segments": segments,
+        }},
+        "compilation": {
+            "schema": "riverfield-prompt-compilation-v1",
+            "brief": "One 60-second brief.",
+            "compiled_prompt": "segment one prompt",
+            "compiled_prompt_sha256": "a" * 64,
+            "compiled_prompts": ["segment one prompt", "segment two prompt", "segment three prompt", "segment four prompt"],
+            "segments": [{"index": row["index"], "prompt_sha256": row["prompt_sha256"], "prompt_chars": row["prompt_chars"],
+                          "requested_segment_seconds": 15, "planned_frames": 362, "planned_seconds": 15.083333333333334}
+                         for row in segments],
+            "timeline": {"requested_seconds": 60, "frame_count": 362, "fps": 24, "compiled_clip_seconds": 15.083333333333334,
+                         "clip_count": 4, "expected_segments": 4, "episode_seconds": 60,
+                         "segment_requested_seconds": 15, "segment_duration_seconds": 15.083333333333334,
+                         "final_clip_remaining_seconds": 14.75, "assembled_frame_count": 1448,
+                         "assembled_seconds": 60.333333333333336},
+            "compiler": {"id": "superprompt-h3", "implementation": "riverfield-superprompt-compiler",
+                         "version": "1.0.0", "mode": "t2va", "guide_node": 226},
+            "model": {"id": "qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors",
+                      "backend": "comfyui-prompt-enhancer-graph"},
+            "timing": {"compile_ms": 338910.9, "model_call_ms": 338908.5},
+        },
+        "receipt": {
+            "schema": "riverfield-generation-receipt-v1", "engine": "riverflash-native",
+            "backend": "riverflash-native", "profile": "h3-fl2va-dwd2step-v8",
+            "engine_revision": "c827ff97905e2bd7b22d1dd7cd318e45d62cd7cb",
+            "production": {"mode": "superprompt-multi-segment", "superprompt_compilations": 1, "segment_count": 4},
+            "inputs": {"brief_sha256": "b" * 64},
+            "segments": [{"index": row["index"], "history_id": row["history_id"], "file": row["file"]} for row in segments],
+            "output": {"file": "out-01.mp4", "history_id": PRODUCTION_ID},
+            "timings": {"profile": "h3-fl2va-dwd2step-v8", "engine_kind": "h3-dwd",
+                        "superprompt_compile_ms": 338910.9, "wall_ms": 658000},
+        },
+        "duration_contract": {"schema": "riverfield-duration-contract-v1", "status": "ok", "semantics": "exact",
+                              "policy": "strict", "requested_seconds": 60, "actual_seconds": 60.333333333333336,
+                              "tolerance_seconds": 0.15, "message": "production plan assembled"},
+    }
+
+
 def read_sse_event(response):
     """Read one SSE event or keepalive comment from an http.client response."""
     event = None
@@ -316,6 +385,31 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("RelayVSR DiT 1-step sampling", {s["label"] for s in relay})
         self.assertIn("RelayVSR Flash VAE decode", {s["label"] for s in relay})
         self.assertTrue(all(stage.get("engine_kind") in ("h3-dwd", "relayvsr") for stage in stages))
+
+    def test_superprompt_production_exposes_plan_segments_progress_and_compile_timing(self):
+        entry = production_entry()
+        normalized = console.normalize_job(entry)
+        self.assertTrue(normalized["superprompt_enabled"])
+        self.assertEqual(normalized["total_duration_seconds"], 60)
+        self.assertEqual(normalized["segment_duration_seconds"], 15)
+        self.assertEqual(normalized["segment_count"], 4)
+        self.assertEqual(normalized["superprompt_compile_ms"], 338910.9)
+        production = normalized["riverflash_production"]
+        self.assertEqual(production["segment_progress"], "Segment 4/4")
+        self.assertEqual(len(production["segments"]), 4)
+        self.assertEqual(production["segments"][0]["actual_frames"], 362)
+        self.assertEqual(production["segments"][3]["history_id"], "20261219-1015000004-seg4")
+        self.assertTrue(production["assembly"]["audio"])
+        self.assertAlmostEqual(production["assembled_seconds"], 1448 / 24)
+        stages = console.stage_timings(entry, console.classify_job(entry))["stages"]
+        keys = [row["key"] for row in stages]
+        self.assertIn("superprompt_compile_ms", keys)
+        self.assertIn("wall_ms", keys)
+        # A plain single-clip compiled run keeps its previous shape: no production panel data.
+        plain = console.normalize_job(compiled_entry())
+        self.assertFalse(plain["superprompt_enabled"])
+        self.assertIsNone(plain["riverflash_production"])
+        self.assertIsNone(plain["segment_count"])
 
     def test_loopback_only_binding(self):
         self.assertEqual(console.loopback_host("localhost"), "127.0.0.1")

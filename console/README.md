@@ -49,10 +49,15 @@ updates. The existing JSON API (`/api/health`, `/api/overview`, `/api/jobs`, `/a
 - Hardware metrics from Riverfield `/api/gpu` plus local host CPU/RAM reads. Metrics the local stack
   does not expose, such as live GPU utilisation, temperature, and disk administration, are shown
   as unavailable with a reason instead of being fabricated.
-- A generation inspector with the original creative brief, compiled H3 prompt, compiler
+- A generation inspector with the original creative brief, compiled H3 prompt (and every ordered
+  segment prompt for a SuperPrompt production), compiler
   implementation/version/guide/model/sampling config/hashes/timing/validation, ordered reference
   hashes, effective settings, immutable generation receipt, duration contract, structured native
   log events, engine performance row, and media playback/contact sheet/frame inspection.
+- SuperPrompt multi-segment productions show their derived plan (total duration, segment duration,
+  segment count), the one-time SuperPrompt compilation time, `Segment k/N` progress, each segment's
+  requested/actual duration and frames with a link to its own segment run, and the final assembled
+  film measurements — through the same incremental SSE interface as everything else.
 - H3 DWD and RelayVSR timings are labelled separately: H3 DWD reports encode, pi-Flow sampling,
   and SolH3DWDHead direct decode; RelayVSR reports input/preprocess, RelayVSR DiT 1-step sampling,
   and RelayVSR Flash VAE decode.
