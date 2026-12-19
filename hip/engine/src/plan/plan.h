@@ -36,9 +36,25 @@ enum class Variant : std::uint8_t { dense, spark };
 enum class StepCache : std::uint8_t { off, reuse, tea, taylor, liteca };
 enum class CudaGraph : std::uint8_t { off, on, auto_ };
 enum class RefCache : std::uint8_t { off, on, auto_, steps };
+enum class AttentionProfile : std::uint8_t { default_, v8 };
+
+// Fixed V8 ComfyUI workflow settings: miniMax H3 SLAAttentionROCM + BlockSparseAttention (sol-attn).
+struct V8AttentionSettings {
+  double sparsity = 0.7;                 // H3SLAAttentionROCM sparsity_ratio; topk_ratio = 1 - sparsity = 0.3
+  float tau = 1.0f;                      // BlockSparseAttention sol-attn tau
+  int block_size = 64;                   // both nodes (block_size=64, BLOCK_SIZE=64)
+  int min_seq_len = 8192;                // H3SLAAttentionROCM min_seq_len (below: dense int8_attention)
+  int min_tokens = 12288;                // BlockSparseAttention min_tokens (below: SLA override path)
+  std::uint64_t dense_blocks = (std::uint64_t(1) << 0) | (std::uint64_t(1) << 1);  // dense_blocks="0, 1"
+  bool protect_audio = true;             // H3SLAAttentionROCM protect_audio
+  bool sla_sink_prefix = false;         // installed RiverField SLA override leaves prefix=0 (sink_blocks=None)
+  bool operator==(const V8AttentionSettings&) const = default;
+};
 
 struct Settings {
   Variant variant = Variant::dense;
+  AttentionProfile profile = AttentionProfile::default_;
+  V8AttentionSettings v8{};
   float warmup = 0.2f;
   bool warmup_explicit = false;
   int min_rows = 12288;

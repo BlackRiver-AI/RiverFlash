@@ -1,5 +1,7 @@
 #include "hip/hip_runtime.h"
 #include "models/h3/prompt_format.h"
+#include "models/qwen3vl/qwen3vl.h"
+#include "models/qwen35/qwen35.h"
 
 #include <algorithm>
 #include <array>
@@ -98,6 +100,28 @@ text_encoder::Tokens format_clip(const text_encoder::Tokenizer& tok, const text_
 text_encoder::Batch encode(text_encoder::Encoder& encoder, std::span<const text_encoder::Picture> sheets,
                            std::span<const text_encoder::Clip> clips, std::optional<text_encoder::Prefix> cached,
                            hipStream_t stream, bool save_prefix, std::string_view picture_label) {
+  if (text_encoder::is_qwen35(encoder)) {
+    qwen35::Encoder* qe = text_encoder::qwen35_encoder(encoder);
+    if (!qe) throw std::runtime_error("qwen35 encoder unavailable");
+    qwen35::PromptInput input;
+    input.picture_label = picture_label.empty() ? std::string("<Picture %d>: ") : std::string(picture_label);
+    if (!clips.empty()) input.prompt = clips[0].prompt;
+    input.images.reserve(sheets.size());
+    for (const text_encoder::Picture& pic : sheets)
+      input.images.push_back({pic.rgb, pic.h, pic.w, pic.label_index});
+    for (const text_encoder::Clip& clip : clips) {
+      for (const text_encoder::Video& video : clip.videos) {
+        if (!video.frames.empty())
+          throw std::runtime_error("qwen35 text encoder: video reference/guide frames are not supported");
+      }
+    }
+    qwen35::PromptOutput po = qe->encode_prompt(input, stream);
+    text_encoder::Batch out;
+    out.prompts.resize(1);
+    out.prompts[0].states = std::move(po.states);
+    out.prompts[0].tags = std::move(po.tags);
+    return out;
+  }
   const text_encoder::Tokenizer& tok = text_encoder::tokenizer(encoder);
   const text_encoder::Config& cfg = text_encoder::config(encoder);
   const text_encoder::Tokens head =

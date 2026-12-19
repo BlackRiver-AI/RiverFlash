@@ -538,8 +538,13 @@ struct Encoder::Impl {
 Encoder::Encoder(const std::filesystem::path& checkpoint, EncodePrecision precision) : impl_(std::make_unique<Impl>()) {
   impl_->precision = precision;
   const Safetensors st(checkpoint);
-  load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
-  load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
+  if (st.has("latents_mean") && st.has("latents_std")) {
+    load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
+    load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
+  } else if (!try_load_latent_stats_from_metadata(st, impl_->latents_mean.data(), impl_->latents_std.data())) {
+    load_float(st, "latents_mean", {k_latent_channels}, impl_->latents_mean.data(), k_latent_channels);
+    load_float(st, "latents_std", {k_latent_channels}, impl_->latents_std.data(), k_latent_channels);
+  }
 
   auto add_norm = [&](std::string name, int c) {
     impl_->norms.push_back({std::move(name), c, 0, 0});

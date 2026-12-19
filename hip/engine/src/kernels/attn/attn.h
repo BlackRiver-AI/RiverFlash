@@ -29,6 +29,9 @@ enum class Keys : std::uint8_t {
   all,
   routed,
   listed,
+  v8_tau,
+  v8_topk,
+  v8_dense,
 };
 
 enum class Reuse : std::uint8_t {
@@ -53,6 +56,9 @@ struct Plan {
   std::int32_t* tile_offsets = nullptr;
   std::int32_t* tile_keys = nullptr;
   Rows rows;
+  int v8_sink_kv0 = 0, v8_sink_kv1 = 0;
+  int v8_sink_q0 = 0, v8_sink_q1 = 0;
+  int v8_topk_count = 0;
 };
 
 struct Device {
@@ -78,9 +84,15 @@ struct Args {
   const __hip_bfloat16* v = nullptr;
   long long q_row_stride = 0, kv_row_stride = 0;
   int kv_rows = 0;
+  // V8 ComfyUI layout boundaries (logical row indices; -1 when unknown).
+  int v8_video_begin = -1;
+  int v8_audio_start = -1;
+  bool v8_has_audio = false;
 };
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);
+std::size_t v8_workspace_bytes(int rows, int heads);
+std::size_t v8_dense_workspace_bytes(int rows, int heads);
 
 void attend(const Args& args, const Plan& plan, hipStream_t stream);
 

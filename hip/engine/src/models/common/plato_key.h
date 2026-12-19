@@ -40,6 +40,8 @@ class PlatoKey {
 
   std::vector<__hip_bfloat16> project(std::span<const __hip_bfloat16> states, std::span<const std::uint8_t> tags,
                                      hipStream_t stream, bool apply_token0_sink = true) const;
+  /** Float32-state projection returning float32 output (no token0 sink injection). */
+  std::vector<float> project_f32(std::span<const float> states, std::span<const std::uint8_t> tags) const;
 
   void release_gpu() const noexcept;
 
@@ -47,6 +49,8 @@ class PlatoKey {
   void ensure_gpu_weights(int device, hipStream_t stream) const;
   void project_rows(const PlatoAffine& affine, const float* d_weight, std::span<const __hip_bfloat16> states,
                     std::span<const int> row_indices, __hip_bfloat16* out, hipStream_t stream) const;
+  void project_rows_f32(const PlatoAffine& affine, std::span<const float> states,
+                        std::span<const int> row_indices, float* out) const;
 
   int d_source_ = 0;
   int d_target_ = 0;

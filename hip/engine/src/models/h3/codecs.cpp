@@ -57,6 +57,12 @@ std::vector<std::uint8_t> fit_guide_rgb(const tela_video& v, const GuideGeometry
   return vae::fit_guide(v.rgb, gg.frames, v.width, v.height, gg.feed_width, gg.feed_height, gg.width, gg.height);
 }
 
+bool is_qwen35_model_path(const fs::path& p) {
+  const std::string lower = parse::ascii_lower(p.filename().string());
+  return lower.find("qwen3.8") != std::string::npos || lower.find("qwen35") != std::string::npos ||
+         lower.find("heretic") != std::string::npos;
+}
+
 bool is_tokenizer_dir(const fs::path& dir) {
   std::error_code ec;
   return !dir.empty() && fs::is_directory(dir, ec) && fs::is_regular_file(dir / "vocab.json", ec);
@@ -68,24 +74,24 @@ fs::path find_tokenizer(const CodecPaths& paths) {
       throw std::runtime_error("tokenizer not found (missing vocab.json): " + paths.tokenizer.string());
     return paths.tokenizer;
   }
-
+  const bool qwen35 = is_qwen35_model_path(paths.text_encoder);
+  const std::string tok_name = qwen35 ? "qwen35-tokenizer" : "qwen2-tokenizer";
   std::vector<fs::path> candidates;
   if (const fs::path dir = os::executable_dir(); !dir.empty()) {
-    for (const char* rel : {"assets/qwen2-tokenizer", "../assets/qwen2-tokenizer",
-                            "../../assets/qwen2-tokenizer", "../../../assets/qwen2-tokenizer"})
-      candidates.push_back(dir / rel);
+    for (const char* rel : {"assets/", "../assets/", "../../assets/", "../../../assets/"})
+      candidates.push_back(dir / (std::string(rel) + tok_name));
   }
   const auto roots = parse::model_search_roots(paths.has_explicit_models ? paths.models : fs::path{});
   for (const parse::ModelRoot& rt : roots)
-    candidates.push_back(rt.dir / "text_encoders" / "qwen2-tokenizer");
+    candidates.push_back(rt.dir / "text_encoders" / tok_name);
   if (!paths.has_explicit_models && !paths.models.empty())
-    candidates.push_back(paths.models / "text_encoders" / "qwen2-tokenizer");
+    candidates.push_back(paths.models / "text_encoders" / tok_name);
 #ifdef TELA_ASSETS_DIR
-  candidates.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / "qwen2-tokenizer");
+  candidates.push_back(parse::path_from_utf8(TELA_ASSETS_DIR) / tok_name);
 #endif
   for (const fs::path& candidate : candidates)
     if (is_tokenizer_dir(candidate)) return candidate;
-  throw std::runtime_error("tokenizer not found: pass --tokenizer <dir> pointing to qwen2-tokenizer");
+  throw std::runtime_error("tokenizer not found: pass --tokenizer <dir> pointing to " + tok_name);
 }
 
 std::vector<tela_picture> checked_sheets(const tela_inputs& in, const Geometry& g, const char* stage) {
@@ -602,7 +608,7 @@ struct Codecs::Impl {
     if (g.has_first_frame) {
       if (!keyframes || !keyframes->first.rgb) throw std::runtime_error("encode_prompt: first_frame pixels missing");
       out.fitted.push_back({g.width, g.height, next_label++,
-                            vae::fit_cover(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
+                            vae::fit_sheet(keyframes->first.rgb, keyframes->first.width, keyframes->first.height, g.width, g.height)});
     }
     if (g.has_last_frame) {
       if (!keyframes || !keyframes->last.rgb) throw std::runtime_error("encode_prompt: last_frame pixels missing");
@@ -806,7 +812,7 @@ ResidencyStatus Codecs::residency_status() const noexcept {
   } else {
     st.aux_tier = os::HostTier::disk;
   }
-  if (impl_->video_dec) st.host_resident_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+  if (impl_->video_dec) st.host_resident_bytes += vae::Decoder::host_bytes(impl_->paths.video_vae_decode, impl_->paths.vae_decode_precision);
   if (impl_->image_dec) st.host_resident_bytes += impl_->image_dec->host_bytes();
   if (impl_->audio_dec) st.host_resident_bytes += audio_vae::decode_weight_bytes();
   if (impl_->audio) st.host_resident_bytes += impl_->audio->weight_bytes;
@@ -1046,7 +1052,7 @@ std::vector<Keyframe> Codecs::encode_keyframes(const KeyframeInputs& keyframes, 
   std::size_t first_idx = 0;
   if (g.has_first_frame) {
     if (!keyframes.first.rgb) throw std::runtime_error("encode_keyframes: first_frame pixels missing");
-    first_rgb = vae::fit_cover(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
+    first_rgb = vae::fit_sheet(keyframes.first.rgb, keyframes.first.width, keyframes.first.height, g.width, g.height);
     std::vector<float> latent = enc.encode(first_rgb.data(), 1, g.height, g.width, arena.at(0), arena.capacity(), stream);
     first_idx = out.size();
     out.push_back(Keyframe{0, std::move(latent), 1, g.height / 16, g.width / 16});
@@ -1242,7 +1248,7 @@ std::size_t Codecs::encode_scratch_bytes(const Geometry& g, bool need_prompt, bo
     vae_need = std::max(vae_need, std::size_t(750) << 20);
 
   std::size_t text_need = 0;
-  if (need_prompt) {
+  if (need_prompt && !is_qwen35_model_path(impl_->paths.text_encoder)) {
     const auto prec = impl_->paths.text_precision;
     text_encoder::Config te_cfg = text_encoder::Config::qwen3vl_32b();
     {
@@ -1306,7 +1312,7 @@ Codecs::PrefetchGuard Codecs::prefetch(std::span<const Stage> stages, int thread
 
   std::size_t total_bytes = 0;
   for (Stage st : todo) {
-    if (st == Stage::video_dec) total_bytes += vae::Decoder::host_bytes(impl_->paths.vae_decode_precision);
+    if (st == Stage::video_dec) total_bytes += vae::Decoder::host_bytes(impl_->paths.video_vae_decode, impl_->paths.vae_decode_precision);
     else if (st == Stage::image_dec) total_bytes += vae::ImageDecoder::host_bytes(impl_->paths.image_vae);
     else if (st == Stage::audio_dec) total_bytes += audio_vae::decode_weight_bytes();
   }
@@ -1405,7 +1411,7 @@ std::size_t Codecs::decode_scratch_bytes(int t, int h, int w, int audio_t, Audio
                  : vae::ImageDecoder::scratch_bytes(impl_->paths.image_vae, h, w,
                                                     impl_->vram_budget.load(std::memory_order_acquire));
     } else {
-      need = vae::Decoder::scratch_bytes(t, h, w, impl_->paths.vae_decode_precision,
+      need = vae::Decoder::scratch_bytes(impl_->paths.video_vae_decode, t, h, w, impl_->paths.vae_decode_precision,
                                          impl_->vram_budget.load(std::memory_order_acquire));
     }
   }

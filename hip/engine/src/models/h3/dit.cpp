@@ -371,7 +371,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
 
 void run_full_attn(Model& model, const Block& block, const plan::Position& at, const plan::Settings& attention,
                    const attn::Rows& rows, const nn::AdaNorm& norm1, nn::Tensor<__hip_bfloat16> h,
-                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac) {
+                   const nn::Linear& qkv_lin, const nn::LinearHooks& qkv_hooks, nn::Ctx& ac,
+                   const layout::Layout* h3_layout) {
   const gpu::Precision& precision = model.profile.precision;
   const Buffers& b = model.buffers;
   const hipStream_t stream = ac.stream;
@@ -389,6 +390,15 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
                   .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
+  if (attention.profile == plan::AttentionProfile::v8 && h3_layout != nullptr) {
+    for (const layout::Segment& seg : h3_layout->segments) {
+      if (seg.kind == layout::Kind::video) args.v8_video_begin = seg.begin;
+      else if (seg.kind == layout::Kind::audio) {
+        args.v8_audio_start = seg.begin;
+        args.v8_has_audio = true;
+      }
+    }
+  }
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
   if (plan.keys != attn::Keys::all) args.path = precision.sparse;
@@ -618,7 +628,7 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   DitScratchBytes out;
   out.needs_full_y = !fuse_gate;
-  out.qkv_chunk = fused_quant ? mode.qkv_chunk : 0;
+  out.qkv_chunk = (fused_quant && attention.profile != plan::AttentionProfile::v8) ? mode.qkv_chunk : 0;
   out.head_groups = (out.qkv_chunk > 0 && fused_quant) ? std::max(1, mode.head_groups) : 1;
   out.swiglu_chunk = fused_quant ? std::min(rows, model.profile.facts.l2 >= (32ull << 20) ? 6144 : 8192)
                                  : std::min(mlp_rows, rows);
@@ -636,6 +646,11 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
     out.attn_ws = attn::workspace_bytes(precision.dense, rows, heads);
     if (attention.variant == plan::Variant::spark)
       out.attn_ws = std::max(out.attn_ws, attn::workspace_bytes(precision.sparse, rows, heads));
+  }
+  if (attention.profile == plan::AttentionProfile::v8) {
+    const auto v8_bytes = rows < attention.v8.min_seq_len ? attn::v8_dense_workspace_bytes(rows, heads)
+                                                          : attn::v8_workspace_bytes(rows, heads);
+    out.attn_ws = std::max(out.attn_ws, v8_bytes);
   }
   out.attn_ws = round_up(out.attn_ws, std::size_t(256));
 
@@ -1054,10 +1069,10 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
                                   .post_needs_input = false};
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
-    if (b.qkv_chunk > 0 && fused_quant)
+    if (b.qkv_chunk > 0 && fused_quant && attention.profile != plan::AttentionProfile::v8)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
-      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+      run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac, h3_layout);
   }
   g0.release();
 

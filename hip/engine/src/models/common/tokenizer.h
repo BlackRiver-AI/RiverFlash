@@ -60,6 +60,8 @@ class Tokenizer {
   explicit Tokenizer(const std::filesystem::path& path,
                      std::span<const std::pair<std::string_view, std::int32_t>> extra_added = {});
   std::vector<std::int32_t> encode(std::string_view text, std::size_t max_tokens = 0) const;
+  /** Decode one token id with skip_special_tokens=false (byte-level BPE aware). */
+  std::string decode_token(std::int32_t id) const;
   std::optional<std::int32_t> find_special_id(std::string_view token) const;
   std::int32_t special_id(std::string_view token) const;
   const TokenizerConfig& config() const noexcept { return config_; }
@@ -86,6 +88,8 @@ class Tokenizer {
   std::vector<std::pair<std::string, std::int32_t>> added_;
   std::array<std::vector<std::size_t>, 256> added_by_first_{};
   std::optional<std::int32_t> unk_id_;
+  mutable std::unordered_map<std::int32_t, std::string> id_to_token_;
+  mutable bool id_to_token_built_ = false;
   bool replace_space_with_metaspace_ = false;
   PrependMetaspace prepend_metaspace_ = PrependMetaspace::never;
   bool apply_nfc_ = false;

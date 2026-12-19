@@ -64,6 +64,9 @@ SMOKE OK
 | `i8_rowwise_gemm` | rocWMMA INT8 16x16x32 WMMA + per-row scales, bf16 output | `rf_convrot_smoke`: max_rel 0.0033 |
 | `tela::linear` INT8 ConvRot + BF16 | hipBLAS INT8 GEMM (`HIPBLAS_COMPUTE_32I`) + fused dequant/bias epilogue; BF16 via rocWMMA; seeded stochastic ConvRot rounding for LoRA fold | `rf_linear_smoke`: int8 out_rel 0.00344; real H3 `blocks.0.attn.qkv_proj` max_rel 0.00274; hipBLAS INT8 ≈40 TFLOPS on gfx1151 |
 | H3 DiT dense attention | rocWMMA bf16 flash attention (128 query rows/block, 32-key tiles, online softmax), full non-causal, exact QK RMSNorm + packed bf16 RoPE | `rf_attn_smoke`: max_abs 0.00159; causal reference differs by 1.03; ≈8.4 TFLOPS/layer at 9457 rows / 56 heads |
+| H3 V8 INT8 dense attention | vendored Comfy Kitchen v0.2.44 HIP SageAttention (`ck.int8_attention`): per-row Q/K scales, per-16-key K scales, per-head V scales, `cta_q=128`/`cta_k=64`, INT8 WMMA QK + PV, bf16 in/out; logical row order scattered to the engine order and back | `rf_attn_smoke`: V8 reordered-row path max_abs 0.00351; standalone kernel cos 0.9969 at 8192 rows |
+| H3 V8 SLA + BlockSparse | `H3SLAAttentionROCM` equivalent: sparse top-k SLA override on DiT blocks 0/1 and all blocks for 8192≤S<12288, BlockSparse `ck.sol_attn_chunked` on blocks 2..49 for S≥12288, dense fallback below 8192 | `rf_attn_smoke` SLA/BlockSparse oracles; 56-frame dialogue render transcribes identically to ComfyUI |
+| Qwen3.8 27B text encoder | native hybrid GDN/GatedAttention W4A8 ConvRot: chunked delta rule (chunk 64, padded, inclusive Sklansky cumsum, triangular solve, hipBLASLt FP32 GEMMs), causal prefill math path (hipBLASLt) and flash fp32, per-kernel FMA-contracted RMSNorm, on-device mRoPE, Plato LoRA + CPU OpenBLAS projection + token0 sink | layer-by-layer and final conditioning bit-exact to ComfyUI on the 17-token fixture (0 FP32/BF16 diffs) |
 | H3 pi-H3 1.5 DWD head | native HIP projection/expand/RoPE/QKV-split/unpatchify + rocWMMA indexed window attention (64 query rows/block, 32-key tiles, online softmax); FL2VA base + pi-H3 2/4-step adapter overlay/LoRA fold; 8-layer INT8/BF16 pixel refiner; bypasses video VAE decode | `rf_dwd_smoke`: all 7 kernels match CPU; indexed attention max_abs `0.00195` with tail masking and multi-tile queries; 832x480 73-frame 2-step render verified (see RESULTS.md) |
 | H3 Spark sparse attention | native HIP port: rocWMMA BF16 reblock, FP16 reblock scoring, quantize/summarize, INT8 route score restricted to sparse tiles, exact INT8 QK + native INT8 WMMA PV (`P-128` exact correction) with register-state 2-lane/row softmax, summary keys/dense suffix; HIP Graph capture of Spark + cached reblock permutations; gfx1151 reports `mma_int8`, FP8/FP4 rejected | `rf_spark_smoke`: reblock factor/project, 8580-token bijection, large-dim route oracle 0 mismatches, quantize/summarize oracle, exact sparse/dense oracle max_abs `0.00195`; 311-frame production Spark hybrid optimized from 520.1 s to 318.4 s wall (see RESULTS.md) |
 | `flash::attend` | HIP flash attention for Qwen3-VL / video VAE: GQA, causal/full, segments, prefix KV, key_bias, QK RMSNorm/RoPE, head_dim 64/72/128 | `rf_flash_smoke`: max_abs ≈0.0019 across all modes, prefix KV exact |
@@ -87,8 +90,9 @@ in this order:
    groupwise via the gfx1151 WMMA or `v_dot4_i32_i8` path; W4A8 after INT8.
 4. **Attention** (`src/kernels/attn`): replace `mma.sync`/`ldmatrix`/PTX with
    gfx1151 WMMA plus a wave32 online-softmax flash attention.
-5. **H3 models** (`src/models/h3`): DiT, Qwen3-VL encoder, video/audio VAEs,
-   DWD head (ported), pipeline.
+5. **H3 models** (`src/models/h3`, `src/models/qwen35`): DiT, Qwen3.8 27B
+   (GDN/GatedAttention) and Qwen3-VL encoders, video/audio VAEs, DWD head
+   (ported), pipeline.
 6. **NVFP4 / `_120a`**: not applicable to gfx1151. These Blackwell-only paths
    are excluded; INT8/W4A8/bf16 cover the P0/P1 checkpoints.
 

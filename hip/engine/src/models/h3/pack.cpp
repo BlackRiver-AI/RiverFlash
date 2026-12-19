@@ -66,6 +66,94 @@ std::vector<float> normal(std::size_t count, std::uint64_t seed, std::uint32_t s
   return out;
 }
 
+// ComfyUI's RandomNoise/prepare_noise draws its packed video and audio latents from
+// a single CPU torch.Generator seeded by noise_seed. Match PyTorch's CPU MT19937
+// + contiguous float32 normal_fill_16 stream so identical seeds give identical H3 noise.
+class TorchNormalGenerator {
+ public:
+  explicit TorchNormalGenerator(std::uint64_t seed) {
+    state_[0] = std::uint32_t(seed);
+    for (int j = 1; j < 624; ++j)
+      state_[std::size_t(j)] = 1812433253u * (state_[std::size_t(j - 1)] ^ (state_[std::size_t(j - 1)] >> 30)) + std::uint32_t(j);
+    left_ = 1;
+    next_ = 0;
+  }
+
+  std::vector<float> fill(std::size_t count) {
+    std::vector<float> out(count);
+    if (count == 0) return out;
+    if (count < 16) {
+      for (float& v : out) v = scalar_normal();
+      return out;
+    }
+    for (std::size_t i = 0; i < count; ++i) out[i] = uniform();
+    for (std::size_t i = 0; i + 15 < count; i += 16) box_muller(out.data() + i);
+    if (count % 16 != 0) {
+      float* tail = out.data() + count - 16;
+      for (int i = 0; i < 16; ++i) tail[i] = uniform();
+      box_muller(tail);
+    }
+    return out;
+  }
+
+ private:
+  static std::uint32_t mix_bits(std::uint32_t u, std::uint32_t v) {
+    return (u & 0x80000000u) | (v & 0x7fffffffu);
+  }
+  static std::uint32_t twist(std::uint32_t u, std::uint32_t v) {
+    return (mix_bits(u, v) >> 1) ^ ((v & 1u) ? 0x9908b0dfu : 0u);
+  }
+  void next_state() {
+    std::uint32_t* s = state_.data();
+    left_ = 624;
+    next_ = 0;
+    std::size_t p = 0;
+    for (int j = 624 - 397 + 1; --j; ++p) s[p] = s[p + 397] ^ twist(s[p], s[p + 1]);
+    for (int j = 397; --j; ++p) s[p] = s[p + 397 - 624] ^ twist(s[p], s[p + 1]);
+    s[p] = s[p + 397 - 624] ^ twist(s[p], s[0]);
+  }
+  std::uint32_t next_u32() {
+    if (--left_ == 0) next_state();
+    std::uint32_t y = state_[std::size_t(next_++)];
+    y ^= y >> 11;
+    y ^= (y << 7) & 0x9d2c5680u;
+    y ^= (y << 15) & 0xefc60000u;
+    y ^= y >> 18;
+    return y;
+  }
+  float uniform() { return float(next_u32() & 0xffffffu) * (1.f / 16777216.f); }
+  static void box_muller(float* data) {
+    constexpr float kTwoPi = float(2.0 * std::numbers::pi);
+    for (int j = 0; j < 8; ++j) {
+      const float u1 = 1.f - data[j];
+      const float u2 = data[j + 8];
+      const float radius = std::sqrt(-2.f * std::log(u1));
+      const float theta = kTwoPi * u2;
+      data[j] = radius * std::cos(theta);
+      data[j + 8] = radius * std::sin(theta);
+    }
+  }
+  float scalar_normal() {
+    if (has_cache_) {
+      has_cache_ = false;
+      return cache_;
+    }
+    const double u1 = double(next_u32() & 0xffffffu) * (1.0 / 16777216.0);
+    const double u2 = double(next_u32() & 0xffffffu) * (1.0 / 16777216.0);
+    const double radius = std::sqrt(-2.0 * std::log1p(-u2));
+    const double theta = 2.0 * std::numbers::pi * u1;
+    cache_ = float(radius * std::sin(theta));
+    has_cache_ = true;
+    return float(radius * std::cos(theta));
+  }
+
+  std::array<std::uint32_t, 624> state_{};
+  int left_ = 0;
+  int next_ = 0;
+  float cache_ = 0.f;
+  bool has_cache_ = false;
+};
+
 struct Frame {
   int rows = 0, cols = 0;
   std::vector<double> row_at, col_at;
@@ -662,7 +750,9 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
            " ms) is at or past output duration (" + std::to_string(int(std::floor(output_duration_ms))) + " ms)");
   }
 
-  r.noise_video = normal(video_floats, seed, noise_video_stream);
+  std::optional<TorchNormalGenerator> generator;
+  if (settings.comfy_seed_noise) generator.emplace(seed);
+  r.noise_video = generator ? generator->fill(video_floats) : normal(video_floats, seed, noise_video_stream);
   if (!e.canvas.empty()) {
     r.clean_video = e.canvas.latent;
     if (settings.is_lock_video) r.mask_video.assign(video_floats, 0.f);
@@ -671,7 +761,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
     r.clean_video.assign(video_floats, 0.f);
   }
   if (audio_floats > 0) {
-    r.noise_audio = normal(audio_floats, seed, noise_audio_stream);
+    r.noise_audio = generator ? generator->fill(audio_floats) : normal(audio_floats, seed, noise_audio_stream);
     if (eff_audio == AudioMode::forced) {
       r.clean_audio = e.sound.target.latent;
       for (float& value : r.clean_audio) value *= r.audio_scale;

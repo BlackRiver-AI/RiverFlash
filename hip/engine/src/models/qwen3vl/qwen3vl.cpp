@@ -21,6 +21,7 @@
 #include "models/common/vram.h"
 #include "models/qwen3vl/kernels/ops.h"
 #include "models/qwen3vl/tokens.h"
+#include "models/qwen35/qwen35.h"
 #include "nn/ctx.h"
 #include "nn/flash.h"
 #include "nn/linear.h"
@@ -46,6 +47,7 @@ namespace tela::text_encoder {
 enum class Nvfp4Mode : std::uint8_t { native, bf16_dequant, emulate };
 
 struct Encoder {
+  std::unique_ptr<qwen35::Encoder> qwen35_enc;
   std::optional<Safetensors> file;
   std::filesystem::path checkpoint_path;
   Config cfg;
@@ -91,6 +93,25 @@ struct Encoder {
       }
     }
     file.emplace(checkpoint);
+    if (qwen35::is_qwen35_checkpoint(*file)) {
+      qwen35::OpenOptions qopts;
+      std::error_code qec;
+      if (std::filesystem::is_directory(dir, qec) && !qec &&
+          std::filesystem::is_regular_file(dir / "vocab.json", qec) && !qec &&
+          dir.filename().string().find("qwen35") != std::string::npos) {
+        qopts.tokenizer_dir = dir;
+      }
+      qopts.plato_key = opts.plato_key;
+      qopts.target_hidden = opts.target_hidden;
+      qopts.load_vision = opts.load_vision;
+      qopts.vram_budget_bytes = opts.vram_budget_bytes;
+      qwen35_enc = qwen35::Encoder::load(checkpoint, qopts);
+      cfg = Config::qwen3vl_32b();
+      embed = {};
+      host = {};
+      file.reset();
+      return;
+    }
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
     saliency_layers = resolve_saliency_layers(cfg.layers, opts.saliency_layers);
@@ -1630,6 +1651,13 @@ std::size_t checkpoint_store_bytes(const std::filesystem::path& path) {
 
 std::size_t estimate_host_bytes(const std::filesystem::path& path, WeightPrecision precision) {
   const std::size_t store = checkpoint_store_bytes(path);
+  if (store > 0 && (precision == WeightPrecision::w4a8 || precision == WeightPrecision::int8)) {
+    try {
+      Safetensors probe(path);
+      if (qwen35::is_qwen35_checkpoint(probe)) return qwen35::estimate_host_bytes(probe);
+    } catch (const std::exception&) {
+    }
+  }
   if (store == 0) {
     const bool is_w4 =
         precision == WeightPrecision::int4 || precision == WeightPrecision::w4a8 || is_nvfp4_precision(precision);
@@ -1650,8 +1678,18 @@ const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
 const Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
+bool is_qwen35(const Encoder& encoder) noexcept { return encoder.qwen35_enc != nullptr; }
+
+qwen35::Encoder* qwen35_encoder(Encoder& encoder) noexcept { return encoder.qwen35_enc.get(); }
+
+qwen35::Encoder* qwen35_encoder(const Encoder& encoder) noexcept { return encoder.qwen35_enc.get(); }
+
 void set_vram_budget(Encoder& encoder, std::size_t bytes) {
   encoder.vram_budget = bytes;
+  if (encoder.qwen35_enc) {
+    encoder.qwen35_enc->set_vram_budget(bytes);
+    return;
+  }
   if (encoder.lm_vram.capacity() > 0 && bytes > 0 &&
       bytes < vram::sat_add(encoder.lm_vram.capacity(), std::size_t(3) << 30)) {
     release_vram(encoder);
@@ -1664,12 +1702,20 @@ void set_vram_cache(Encoder& encoder, bool enable) {
 }
 
 void release_vram(Encoder& encoder) noexcept {
+  if (encoder.qwen35_enc) {
+    encoder.qwen35_enc->release_gpu();
+    return;
+  }
   encoder.lm_vram.release();
   encoder.lm_vram_offsets.clear();
   encoder.lm_vram_layers = 0;
 }
 
 void release_scratch(Encoder& encoder) {
+  if (encoder.qwen35_enc) {
+    encoder.qwen35_enc->release_scratch();
+    return;
+  }
   encoder.arena.release();
   if (encoder.plato_key) encoder.plato_key->release_gpu();
   if (encoder.uploader) encoder.uploader->release_gpu();
@@ -1677,10 +1723,12 @@ void release_scratch(Encoder& encoder) {
 }
 
 std::size_t vram_bytes(const Encoder& encoder) noexcept {
+  if (encoder.qwen35_enc) return encoder.qwen35_enc->device_bytes();
   return encoder.arena.capacity() + encoder.lm_vram.capacity();
 }
 
 std::size_t host_allocated_bytes(const Encoder& encoder) noexcept {
+  if (encoder.qwen35_enc) return encoder.qwen35_enc->host_bytes();
   if (encoder.host.region) return encoder.host.region->size();
   if (encoder.host.store && !encoder.host.store.spilled() && encoder.host.store.ram())
     return encoder.host.store.ram()->size();
@@ -1688,11 +1736,13 @@ std::size_t host_allocated_bytes(const Encoder& encoder) noexcept {
 }
 
 std::size_t host_spill_bytes(const Encoder& encoder) noexcept {
+  if (encoder.qwen35_enc) return 0;
   if (encoder.host.store && encoder.host.store.spilled()) return encoder.host.store.total_bytes();
   return 0;
 }
 
 os::HostTier host_tier(const Encoder& encoder) noexcept {
+  if (encoder.qwen35_enc) return os::HostTier::host_pageable;
   if (encoder.host.is_pinned()) return os::HostTier::host_pinned;
   if (encoder.host.region || (encoder.host.store && !encoder.host.store.spilled()))
     return os::HostTier::host_pageable;

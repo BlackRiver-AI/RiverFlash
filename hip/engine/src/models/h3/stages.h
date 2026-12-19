@@ -155,6 +155,7 @@ constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
 
 struct PackSettings {
   model::Sampler sampler = model::Sampler::lcm;
+  bool comfy_seed_noise = false;
   std::vector<float> knots;
   float shift_video = model::shift_video, shift_audio = model::shift_audio;
   double megapixels = 0.92;

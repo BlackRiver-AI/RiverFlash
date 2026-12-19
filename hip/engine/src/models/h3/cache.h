@@ -72,7 +72,7 @@ class Cache {
   std::array<std::optional<Digest>, piece_count> keys_;
 };
 
-inline constexpr std::uint32_t k_prompt_blob_version = 1;
+inline constexpr std::uint32_t k_prompt_blob_version = 2;
 
 struct PromptKeyInputs {
   std::string_view version = TELA_VERSION;

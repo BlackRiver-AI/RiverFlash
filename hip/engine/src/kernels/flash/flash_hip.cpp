@@ -38,6 +38,13 @@ struct Conv<__half> {
   static __device__ __forceinline__ __half from(float v) { return __float2half_rn(v); }
 };
 
+template <>
+struct Conv<float> {
+  static __device__ __forceinline__ float to(float v) { return v; }
+  static __device__ __forceinline__ float load(float v) { return v; }
+  static __device__ __forceinline__ float from(float v) { return v; }
+};
+
 template <int D, class T>
 __device__ __forceinline__ void copy_head(T* dst, const T* src, int lane) {
   for (int d = lane; d < D; d += 32) dst[d] = src[d];
@@ -155,7 +162,7 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
 
 template <int D, class T, bool IsCausal>
 __global__ void __launch_bounds__(256) attend_kernel(Args a) {
-  constexpr int kTile = 32;
+  constexpr int kTile = (D >= 256) ? 16 : 32;
   constexpr int kIters = (D + 31) / 32;
   constexpr int kBq = 8;  // one query row per warp
   __shared__ T smem_k[kTile][D];
@@ -345,6 +352,7 @@ void dispatch_dtype(const Args& args, hipStream_t stream) {
     case 64: return launch_for_dim<64, T>(args, stream);
     case 72: return launch_for_dim<72, T>(args, stream);
     case 128: return launch_for_dim<128, T>(args, stream);
+    case 256: return launch_for_dim<256, T>(args, stream);
   }
   throw std::runtime_error("flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
 }
@@ -386,6 +394,7 @@ void attend(const Args& args, hipStream_t stream) {
              "flash::attend: segmented attention requires kv_rows == rows");
 
   if (normalized.dtype == Dtype::fp16) dispatch_dtype<__half>(normalized, stream);
+  else if (normalized.dtype == Dtype::fp32) dispatch_dtype<float>(normalized, stream);
   else dispatch_dtype<__hip_bfloat16>(normalized, stream);
 }
 

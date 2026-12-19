@@ -103,6 +103,23 @@ int main() {
   std::vector<__hip_bfloat16> out(out_n);
   check(hipMemcpy(out.data(), dout, out_n * 2, hipMemcpyDeviceToHost), "copy out");
 
+  // Exercise the V8 INT8 fallback with a nontrivial logical-to-engine order.
+  std::vector<std::int32_t> order(HEADS * ROWS);
+  for (int h = 0; h < HEADS; ++h)
+    for (int r = 0; r < ROWS; ++r) order[h * ROWS + r] = ROWS - 1 - r;
+  std::int32_t* d_order = nullptr;
+  check(hipMalloc(&d_order, order.size() * sizeof(std::int32_t)), "malloc V8 order");
+  check(hipMemcpy(d_order, order.data(), order.size() * sizeof(std::int32_t), hipMemcpyHostToDevice), "copy V8 order");
+  args.workspace_bytes = v8_dense_workspace_bytes(ROWS, HEADS);
+  check(hipMalloc(&args.workspace, args.workspace_bytes), "malloc V8 workspace");
+  plan.keys = Keys::v8_dense;
+  plan.order = d_order;
+  attend(args, plan, nullptr);
+  std::vector<__hip_bfloat16> out_v8(out_n);
+  check(hipMemcpy(out_v8.data(), dout, out_n * 2, hipMemcpyDeviceToHost), "copy V8 out");
+  check(hipFree(args.workspace), "free V8 workspace");
+  check(hipFree(d_order), "free V8 order");
+
   // CPU reference: full non-causal attention with the exact norm+rope.
   std::vector<float> qhat(std::size_t(ROWS) * HEADS * D), khat(std::size_t(ROWS) * HEADS * D);
   const int width = HEADS * D;
@@ -122,7 +139,7 @@ int main() {
       }
     }
   }
-  double max_rel = 0.0, max_abs = 0.0;
+  double max_rel = 0.0, max_abs = 0.0, max_abs_v8 = 0.0;
   const double scale = 1.0 / std::sqrt(double(D));
   for (int r = 0; r < ROWS; ++r) {
     for (int h = 0; h < HEADS; ++h) {
@@ -146,6 +163,9 @@ int main() {
         }
         const double ref = acc / sum;
         const double got = static_cast<float>(out[(std::size_t(r) * HEADS + h) * D + d]);
+        const double got_v8 = static_cast<float>(out_v8[(std::size_t(r) * HEADS + h) * D + d]);
+        if (!std::isfinite(got_v8)) { std::fprintf(stderr, "V8 returned a non-finite value\n"); return 1; }
+        max_abs_v8 = std::max(max_abs_v8, std::fabs(got_v8 - ref));
         const double a = std::fabs(got - ref);
         max_abs = std::max(max_abs, a);
         max_rel = std::max(max_rel, a / std::max(1e-3, std::fabs(ref)));
@@ -173,8 +193,12 @@ int main() {
   }
   std::printf("H3 dense full non-causal attention rows=%d heads=%d D=%d: max_abs=%.6g max_rel=%.6g causal_ref_diff=%.6g\n",
               ROWS, HEADS, D, max_abs, max_rel, causal_diff);
+  std::printf("H3 V8 INT8 dense with reordered rows: max_abs=%.6g\n", max_abs_v8);
   hipFree(dqkv); hipFree(dqn); hipFree(dkn); hipFree(drope); hipFree(dout);
-  if (max_abs > 5e-3 || causal_diff < 1e-2) { std::fprintf(stderr, "attention FAILED\n"); return 1; }
+  if (max_abs > 5e-3 || causal_diff < 1e-2 || max_abs_v8 > 5e-2) {
+    std::fprintf(stderr, "attention FAILED\n");
+    return 1;
+  }
   std::printf("ATTN SMOKE OK\n");
   return 0;
 }

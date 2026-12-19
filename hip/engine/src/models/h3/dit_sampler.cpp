@@ -687,8 +687,9 @@ bool model_has_block_branch(const Weights& w) noexcept {
 std::vector<H3Mode> build_h3_modes(const Model& model, int rows, const plan::Settings& attention,
                                    bool has_block_branch, bool record_notes) {
   const bool fused_quant = linear::is_quantized(model.profile.precision.weights);
+  const bool v8_profile = attention.profile == plan::AttentionProfile::v8;
   const int l2_default = fused_quant ? plan::resolve_qkv_chunk(attention, rows, model.profile.facts.l2) : 0;
-  const bool auto_qkv = attention.qkv_chunk < 0;
+  const bool auto_qkv = !v8_profile && attention.qkv_chunk < 0;
 
   auto can_head_group = [&](int g) -> bool {
     if (!fused_quant || g <= 1 || (heads % g) != 0) return false;

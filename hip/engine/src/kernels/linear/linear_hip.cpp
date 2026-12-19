@@ -124,6 +124,19 @@ __global__ void int8_dequant_epilogue_kernel(const std::int32_t* __restrict__ ac
   }
 }
 
+__global__ void int8_dequant_epilogue_f32_kernel(const std::int32_t* __restrict__ acc,
+                                                 const float* __restrict__ a_scale,
+                                                 const float* __restrict__ b_scale,
+                                                 float* __restrict__ y, int row0, int rows, int n) {
+  const std::size_t total = std::size_t(rows) * std::size_t(n);
+  for (std::size_t idx = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+       idx += std::size_t(gridDim.x) * blockDim.x) {
+    const int r = int(idx / std::size_t(n));
+    const int c = int(idx - std::size_t(r) * std::size_t(n));
+    y[std::size_t(row0 + r) * n + c] = float(acc[idx]) * a_scale[row0 + r] * b_scale[c];
+  }
+}
+
 }  // namespace
 
 std::size_t weight_bytes(Format format, int rows, int cols) {
@@ -326,6 +339,39 @@ void multiply(const Coded& x, const Weight& w, __hip_bfloat16* y, hipStream_t st
     const int blocks = int(std::min<std::size_t>(std::size_t(65535), (total + 255) / 256));
     int8_dequant_epilogue_kernel<<<blocks, 256, 0, stream>>>(
         c_dev, x.scale, w.scale, w.bias, y, r0, rows, n);
+    CUDA_CHECK(hipGetLastError());
+  }
+}
+
+void multiply_f32(const Coded& x, const Weight& w, float* y, hipStream_t stream) {
+  if (x.rows <= 0 || w.rows <= 0) return;
+  if (x.cols != w.cols)
+    throw std::invalid_argument("int8::multiply_f32: activation cols != weight cols");
+  require_convrot_cols(x.cols, "int8::multiply_f32");
+  if (x.group_size != 0 || w.group_size != 0)
+    unsupported("int8 groupwise multiply_f32 (ConvRot per-row expected)");
+  const int m = x.rows, n = w.rows, k = x.cols;
+  constexpr std::size_t kMaxTemp = std::size_t(256) << 20;
+  int chunk = int(kMaxTemp / (std::size_t(n) * sizeof(std::int32_t)));
+  if (chunk < 1) chunk = 1;
+  if (chunk > m) chunk = m;
+  hipblasHandle_t h = int8_handle();
+  if (hipblasSetStream(h, stream) != HIPBLAS_STATUS_SUCCESS)
+    throw std::runtime_error("linear_hip: hipblasSetStream failed");
+  std::int32_t alpha = 1, beta = 0;
+  for (int r0 = 0; r0 < m; r0 += chunk) {
+    const int rows = std::min(chunk, m - r0);
+    auto* c_dev = static_cast<std::int32_t*>(scratch_i32.ensure(std::size_t(rows) * std::size_t(n) * sizeof(std::int32_t)));
+    const std::int8_t* a_ptr = static_cast<const std::int8_t*>(x.codes) + std::size_t(r0) * k;
+    const hipblasStatus_t st = hipblasGemmEx(
+        h, HIPBLAS_OP_T, HIPBLAS_OP_N, n, rows, k, &alpha, w.codes, HIP_R_8I, k, a_ptr, HIP_R_8I, k, &beta, c_dev,
+        HIP_R_32I, n, HIPBLAS_COMPUTE_32I, HIPBLAS_GEMM_DEFAULT);
+    if (st != HIPBLAS_STATUS_SUCCESS)
+      throw std::runtime_error("linear_hip: hipblasGemmEx int8 failed with status " + std::to_string(int(st)));
+    const std::size_t total = std::size_t(rows) * std::size_t(n);
+    const int blocks = int(std::min<std::size_t>(std::size_t(65535), (total + 255) / 256));
+    int8_dequant_epilogue_f32_kernel<<<blocks, 256, 0, stream>>>(
+        c_dev, x.scale, w.scale, y, r0, rows, n);
     CUDA_CHECK(hipGetLastError());
   }
 }

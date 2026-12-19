@@ -80,7 +80,9 @@ std::string banner(const Banner& b) {
   });
   const plan::Settings& a = b.attention;
   const std::string attention =
-      (a.variant == plan::Variant::spark
+      (a.profile == plan::AttentionProfile::v8
+           ? std::string("V8 SLA + BlockSparse")
+           : a.variant == plan::Variant::spark
            ? std::format("Spark fidelity{}top-k {:.0f} %{}{} dense steps", sep, a.topk * 100, sep, b.dense_steps)
            : std::string("dense")) +
       (a.ref_cache != plan::RefCache::off

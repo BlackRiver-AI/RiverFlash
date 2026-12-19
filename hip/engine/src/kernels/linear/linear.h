@@ -148,6 +148,8 @@ CodedBuf coded_at(void* memory, int rows, int cols);
 Coded quantize(Input input, const __hip_bfloat16* x, int rows, int cols, void* memory, hipStream_t stream);
 Coded quantize_norm(const Norm& norm, __hip_bfloat16* x, int begin, int rows, int cols, void* memory, hipStream_t stream);
 void multiply(const Coded& x, const Weight& w, __hip_bfloat16* y, hipStream_t stream);
+/** INT8 ConvRot GEMM with float32 output (no bias): y = (x_codes * x_scale) @ W^T * w_scale. */
+void multiply_f32(const Coded& x, const Weight& w, float* y, hipStream_t stream);
 void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
                                 hipStream_t stream);
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, hipStream_t stream);

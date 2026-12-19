@@ -9,11 +9,15 @@ is a POST to Riverfield's scheduler endpoint; the console never kills a child pr
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
 import re
+import select
+import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -28,6 +32,9 @@ JOB_ID_RE = re.compile(r"^\d{8}-\d{9}-[a-f0-9]{4}$")
 FILE_RE = re.compile(r"^(?:out|input)-[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,5}$")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 TERMINAL = {"succeeded", "failed", "canceled", "expired", "lost"}
+SSE_POLL_INTERVAL = 1.0
+SSE_KEEPALIVE_INTERVAL = 15.0
+SSE_EVENT_SCHEMA = "riverflash-console-events-v1"
 
 H3_STAGE_LABELS = {
     "dit_s": "H3 DWD pi-Flow sampling",
@@ -484,6 +491,28 @@ class RiverfieldClient:
             raise ConsoleError(503, f"Riverfield local API is unavailable: {error}", "RIVERFIELD_UNAVAILABLE") from error
 
 
+def event_fingerprint(payload) -> str:
+    """Stable digest of an SSE payload, ignoring the top-level timestamp."""
+    if isinstance(payload, dict):
+        stable = {key: value for key, value in payload.items() if key != "generated_at"}
+    else:
+        stable = payload
+    raw = json.dumps(stable, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def error_event(scope: str, error: ConsoleError, job_id: str | None = None) -> dict:
+    payload = {
+        "scope": scope,
+        "status": error.status,
+        "code": error.code,
+        "message": error.message,
+    }
+    if job_id is not None:
+        payload["job_id"] = job_id
+    return payload
+
+
 def read_proc_metrics() -> dict:
     cpu = {"available": False, "reason": "Could not read /proc/loadavg"}
     try:
@@ -516,6 +545,20 @@ class ConsoleService:
         self.riverfield = RiverfieldClient(riverfield_url)
         self.riverfield_url = riverfield_url.rstrip("/")
         self.riverfield_out = riverfield_out
+        self._stream_lock = threading.Lock()
+        self._active_streams = 0
+
+    def stream_opened(self):
+        with self._stream_lock:
+            self._active_streams += 1
+
+    def stream_closed(self):
+        with self._stream_lock:
+            self._active_streams = max(0, self._active_streams - 1)
+
+    def active_streams(self) -> int:
+        with self._stream_lock:
+            return self._active_streams
 
     def overview(self) -> dict:
         gpu = None
@@ -838,6 +881,18 @@ def make_handler(service: ConsoleService, static_dir: Path):
             if path == "/api/overview":
                 self._send_json(200, service.overview())
                 return
+            if path in ("/api/events", "/events"):
+                if self.command != "GET":
+                    self._send_error(405, "Method not allowed", "METHOD_NOT_ALLOWED")
+                    return
+                query = urllib.parse.parse_qs(parsed.query)
+                job_id = (query.get("job") or [None])[0]
+                if isinstance(job_id, str):
+                    job_id = job_id.strip() or None
+                if job_id is not None and not JOB_ID_RE.match(job_id):
+                    raise ConsoleError(400, "Invalid job id", "INVALID_JOB_ID")
+                self._serve_events(query, job_id)
+                return
             if path == "/api/jobs":
                 self._send_json(200, service.list_jobs(urllib.parse.parse_qs(parsed.query)))
                 return
@@ -931,6 +986,156 @@ def make_handler(service: ConsoleService, static_dir: Path):
             if self.command != "HEAD":
                 self.wfile.write(data)
 
+        def _write_sse(self, event_name: str, payload) -> None:
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            chunk = f"event: {event_name}\ndata: {data}\n\n".encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
+        def _write_sse_comment(self, text: str) -> None:
+            self.wfile.write(f": {text}\n\n".encode("utf-8"))
+            self.wfile.flush()
+
+        def _sse_wait(self, seconds: float) -> bool:
+            """Sleep up to *seconds*; return True when the SSE client disconnected."""
+            deadline = time.monotonic() + max(0.0, seconds)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], remaining)
+                except (OSError, ValueError):
+                    return True
+                if not readable:
+                    continue
+                try:
+                    data = self.connection.recv(1, socket.MSG_PEEK)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except (OSError, ValueError):
+                    return True
+                if not data:
+                    return True
+                # Drain unexpected client bytes so select() does not spin.
+                try:
+                    self.connection.recv(256)
+                except OSError:
+                    return True
+
+        def _serve_events(self, query: dict, job_id: str | None):
+            interval = max(0.05, float(getattr(self.server, "sse_interval", SSE_POLL_INTERVAL)))
+            keepalive = max(0.05, float(getattr(self.server, "sse_keepalive", SSE_KEEPALIVE_INTERVAL)))
+            service.stream_opened()
+            self._sse_started = True
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("Connection", "keep-alive")
+                self.send_header("X-Accel-Buffering", "no")
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(b"retry: 2000\n\n")
+                self.wfile.flush()
+
+                overview = service.overview()
+                jobs_body = None
+                jobs_error = None
+                try:
+                    jobs_body = service.list_jobs(query)
+                except ConsoleError as error:
+                    jobs_error = error_event("jobs", error)
+                detail = None
+                detail_error = None
+                if job_id:
+                    try:
+                        detail = service.job_detail(job_id)
+                    except ConsoleError as error:
+                        detail_error = error_event("detail", error, job_id)
+                snapshot = {
+                    "schema": SSE_EVENT_SCHEMA,
+                    "type": "snapshot",
+                    "generated_at": iso(now_utc()),
+                    "selected_job_id": job_id,
+                    "overview": overview,
+                    "jobs": jobs_body,
+                    "detail": detail,
+                    "errors": [row for row in (jobs_error, detail_error) if row],
+                }
+                self._write_sse("snapshot", snapshot)
+                last_write = time.monotonic()
+                last_overview = event_fingerprint(overview)
+                last_jobs = event_fingerprint(jobs_body) if jobs_body is not None else None
+                last_detail = event_fingerprint(detail) if detail is not None else None
+                last_jobs_error = event_fingerprint(jobs_error) if jobs_error else None
+                last_detail_error = event_fingerprint(detail_error) if detail_error else None
+                next_poll = time.monotonic() + interval
+
+                while True:
+                    now = time.monotonic()
+                    wake_at = min(next_poll, last_write + keepalive)
+                    if self._sse_wait(max(0.0, wake_at - now)):
+                        break
+                    now = time.monotonic()
+                    wrote = False
+                    if now >= next_poll:
+                        overview = service.overview()
+                        fingerprint = event_fingerprint(overview)
+                        if fingerprint != last_overview:
+                            self._write_sse("overview", overview)
+                            last_overview = fingerprint
+                            wrote = True
+
+                        jobs_recovered = last_jobs_error is not None
+                        try:
+                            jobs_body = service.list_jobs(query)
+                        except ConsoleError as error:
+                            payload = error_event("jobs", error)
+                            fingerprint = event_fingerprint(payload)
+                            if fingerprint != last_jobs_error:
+                                self._write_sse("console_error", payload)
+                                last_jobs_error = fingerprint
+                                wrote = True
+                        else:
+                            last_jobs_error = None
+                            fingerprint = event_fingerprint(jobs_body)
+                            if fingerprint != last_jobs or jobs_recovered:
+                                self._write_sse("jobs", jobs_body)
+                                last_jobs = fingerprint
+                                wrote = True
+
+                        if job_id:
+                            detail_recovered = last_detail_error is not None
+                            try:
+                                detail = service.job_detail(job_id)
+                            except ConsoleError as error:
+                                payload = error_event("detail", error, job_id)
+                                fingerprint = event_fingerprint(payload)
+                                if fingerprint != last_detail_error:
+                                    self._write_sse("console_error", payload)
+                                    last_detail_error = fingerprint
+                                    wrote = True
+                            else:
+                                last_detail_error = None
+                                fingerprint = event_fingerprint(detail)
+                                if fingerprint != last_detail or detail_recovered:
+                                    self._write_sse("detail", detail)
+                                    last_detail = fingerprint
+                                    wrote = True
+                        next_poll = time.monotonic() + interval
+
+                    if wrote:
+                        last_write = time.monotonic()
+                    elif time.monotonic() - last_write >= keepalive:
+                        self._write_sse_comment("keepalive")
+                        last_write = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                pass
+            finally:
+                service.stream_closed()
+                self.close_connection = True
+
         def _proxy_media(self, upstream_path: str, fallback_type: str = "application/octet-stream"):
             headers = {}
             if self.headers.get("Range"):
@@ -970,10 +1175,16 @@ def make_handler(service: ConsoleService, static_dir: Path):
             try:
                 self._route(parsed)
             except ConsoleError as error:
-                self._send_error(error.status, error.message, error.code, error.details)
+                if getattr(self, "_sse_started", False):
+                    self.close_connection = True
+                else:
+                    self._send_error(error.status, error.message, error.code, error.details)
             except Exception as error:  # pragma: no cover - defensive boundary
                 sys.stderr.write(f"[riverflash-console] internal error: {error!r}\n")
-                self._send_error(500, "Internal console error", "INTERNAL_ERROR")
+                if getattr(self, "_sse_started", False):
+                    self.close_connection = True
+                else:
+                    self._send_error(500, "Internal console error", "INTERNAL_ERROR")
 
         def do_GET(self):
             self._dispatch()
@@ -1001,10 +1212,15 @@ def loopback_host(host: str) -> str:
 
 
 def create_server(host: str, port: int, riverfield_url: str, static_dir: Path = STATIC_DIR,
-                  riverfield_out: str | None = None) -> ThreadingHTTPServer:
+                  riverfield_out: str | None = None, sse_interval: float = SSE_POLL_INTERVAL,
+                  sse_keepalive: float = SSE_KEEPALIVE_INTERVAL) -> ThreadingHTTPServer:
     bind_host = loopback_host(host)
     service = ConsoleService(riverfield_url, riverfield_out)
-    return ThreadingHTTPServer((bind_host, port), make_handler(service, static_dir))
+    server = ThreadingHTTPServer((bind_host, port), make_handler(service, static_dir))
+    server.service = service
+    server.sse_interval = sse_interval
+    server.sse_keepalive = sse_keepalive
+    return server
 
 
 def main(argv=None) -> int:

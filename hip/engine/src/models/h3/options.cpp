@@ -677,6 +677,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"slg", K::text, H::allow},
       {"av-lambda", K::number, H::deny},
       {"keep-int8-blocks", K::text, H::deny},
+      {"attention-profile", K::text, H::allow},
       {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},

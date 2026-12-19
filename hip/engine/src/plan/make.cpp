@@ -184,6 +184,9 @@ Resources::Resources(Resources&&) noexcept = default;
 Resources& Resources::operator=(Resources&&) noexcept = default;
 
 int resolve_qkv_chunk(const Settings& settings, int rows, std::size_t) {
+  // V8 attention operates on the full packed QKV buffer (the gfx1151 chunked QKV
+  // path is not implemented; V8 matches ComfyUI's chunked producer mathematically).
+  if (settings.profile == AttentionProfile::v8) return 0;
   if (settings.qkv_chunk == 0) return 0;
   if (settings.qkv_chunk > 0) return rows > settings.qkv_chunk ? settings.qkv_chunk : 0;
   return rows > 32768 ? 4096 : 0;
@@ -411,6 +414,75 @@ attn::Rows begin_block(const Settings& settings, const Position& at, Resources& 
 
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 Resources& resources, void* state, void* scratch, hipStream_t stream) {
+  if (settings.profile == AttentionProfile::v8) {
+    const plan::Layout& layout = *at.layout;
+    if (args.rows != layout.rows)
+      throw std::runtime_error("v8 plan: attention has " + std::to_string(args.rows) + " rows, the layout " +
+                               std::to_string(layout.rows));
+    if (rows.reuse != attn::Reuse::none || rows.active_rows != layout.rows)
+      throw std::runtime_error("v8 plan: KV reuse is not supported by --attention-profile v8");
+    const V8AttentionSettings& v8 = settings.v8;
+    const int blocks = (layout.rows + v8.block_size - 1) / v8.block_size;
+    // Below the SLA cutoff the V8 graph uses Comfy Kitchen's dense INT8 attention.
+    if (layout.rows < v8.min_seq_len) {
+      attn::Plan plan = dense::make(at, args, state);
+      plan.keys = attn::Keys::v8_dense;
+      plan.rows = rows;
+      return plan;
+    }
+    // BlockSparseAttention runs the chunked sol-attn (tau routing, exact KV/query
+    // sinks) for eligible blocks at >= min_tokens; other blocks fall through to
+    // the SLA override (top-k routing, tail=True) at >= min_seq_len.
+    const bool in_dense_blocks = at.block >= 0 && at.block < 64 &&
+                                 ((v8.dense_blocks >> at.block) & std::uint64_t(1)) != 0;
+    const bool block_sparse = layout.rows >= v8.min_tokens && !in_dense_blocks;
+    int sink_kv0 = 0, sink_kv1 = 0, sink_q0 = 0, sink_q1 = 0;
+    if (args.v8_video_begin > 0) {
+      const int sink_end = std::clamp((args.v8_video_begin + v8.block_size - 1) / v8.block_size, 0, blocks);
+      if (block_sparse) {
+        sink_kv0 = 0;
+        sink_kv1 = sink_end;
+        if (!args.v8_has_audio || args.v8_audio_start < 0) {
+          sink_q0 = 0;
+          sink_q1 = sink_end;
+        } else {
+          sink_q0 = std::clamp(args.v8_audio_start / v8.block_size, 0, blocks);
+          sink_q1 = sink_end;
+        }
+      } else if (v8.protect_audio && v8.sla_sink_prefix) {
+        sink_kv0 = 0;
+        sink_kv1 = sink_end;
+      }
+    }
+    attn::Plan plan;
+    plan.order = static_cast<const std::int32_t*>(state);
+    plan.inverse = plan.order + std::size_t(args.heads) * args.rows;
+    plan.v8_sink_kv0 = sink_kv0;
+    plan.v8_sink_kv1 = sink_kv1;
+    plan.v8_sink_q0 = sink_q0;
+    plan.v8_sink_q1 = sink_q1;
+    if (block_sparse) {
+      plan.keys = attn::Keys::v8_tau;
+      plan.tau = v8.tau;
+      plan.topk = 0.f;
+      plan.v8_topk_count = 0;
+    } else {
+      plan.keys = attn::Keys::v8_topk;
+      plan.tau = 0.f;
+      const double topk_ratio = 1.0 - v8.sparsity;
+      plan.topk = float(topk_ratio);
+      const int sink_count = std::max(0, std::min(sink_kv1, blocks) - std::min(sink_kv0, blocks));
+      const int n_avail = blocks - sink_count;
+      int topk = 0;
+      if (n_avail > 0) {
+        const int rounded = int(std::nearbyint(topk_ratio * double(n_avail)));
+        topk = std::max(0, std::min(n_avail - 1, std::max(1, rounded)));
+      }
+      plan.v8_topk_count = topk;
+    }
+    plan.rows = rows;
+    return plan;
+  }
   if (rows.reuse == attn::Reuse::store) {
     if (!resources.cache) throw std::runtime_error("plan::make: reuse store without an open ReuseCache");
     __hip_bfloat16* slot = resources.cache->acquire_store(at.block, stream);
@@ -458,8 +530,23 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.reuse_blocks = enable_adaptive ? default_reuse : 0;
     settings.reuse_adaptive = enable_adaptive;
   };
-  if (k == "spark") {
-    settings.variant = parse_on_off(key, value) ? Variant::spark : Variant::dense;
+  if (k == "attention-profile") {
+    const std::string v = parse::ascii_lower(parse::trim(value));
+    if (v == "v8") {
+      settings.profile = AttentionProfile::v8;
+      settings.variant = Variant::dense;
+    } else if (v.empty() || v == "default" || v == "standard" || v == "dense" || v == "off" || v == "none") {
+      settings.profile = AttentionProfile::default_;
+    } else if (v == "spark") {
+      settings.profile = AttentionProfile::default_;
+      settings.variant = Variant::spark;
+    } else {
+      fail(key, value, "wanted v8 or default");
+    }
+  } else if (k == "spark") {
+    const bool on = parse_on_off(key, value);
+    settings.variant = on ? Variant::spark : Variant::dense;
+    if (on) settings.profile = AttentionProfile::default_;
   } else if (k == "spark-warmup") {
     const float v = number<float>(key, value, value);
     if (!(v >= 0.f && v <= 1.f)) fail(key, value, "must be in [0, 1]");

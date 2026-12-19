@@ -617,6 +617,85 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view text, std::size_t m
   return out;
 }
 
+std::string Tokenizer::decode_token(std::int32_t id) const {
+  for (const auto& [tok, tid] : added_) {
+    if (tid == id) return tok;
+  }
+  if (!id_to_token_built_) {
+    id_to_token_.reserve(vocab_.size());
+    for (const auto& [tok, tid] : vocab_) id_to_token_.try_emplace(tid, tok);
+    id_to_token_built_ = true;
+  }
+  const auto it = id_to_token_.find(id);
+  if (it == id_to_token_.end())
+    throw std::out_of_range("tokenizer: unknown token id " + std::to_string(id));
+  if (config_.pre_tokenizer != PreTokenizer::gpt2_bpe) return it->second;
+
+  // Inverse of GPT-2 byte-to-unicode table.
+  std::array<std::int16_t, 512> cp_to_byte{};
+  cp_to_byte.fill(-1);
+  for (int b = 0; b < 256; ++b) {
+    const std::uint32_t cp = decode_utf8_step(reinterpret_cast<const std::uint8_t*>(k_byte_table.bytes[b].data()),
+                                               k_byte_table.len[b])
+                                  .cp;
+    if (cp < cp_to_byte.size()) cp_to_byte[cp] = static_cast<std::int16_t>(b);
+  }
+  std::string bytes;
+  bytes.reserve(it->second.size());
+  const auto* p = reinterpret_cast<const std::uint8_t*>(it->second.data());
+  for (std::size_t i = 0; i < it->second.size();) {
+    const Utf8Step step = decode_utf8_step(p + i, it->second.size() - i);
+    const std::uint32_t cp = step.cp;
+    if (cp < cp_to_byte.size() && cp_to_byte[cp] >= 0) {
+      bytes.push_back(static_cast<char>(cp_to_byte[cp]));
+    } else {
+      append_utf8(cp, bytes);
+    }
+    i += step.len ? step.len : 1;
+  }
+  // Decode UTF-8 with replacement (ByteLevel decoder default errors="replace").
+  // Replace each maximal invalid subpart with a single U+FFFD, matching WHATWG/Rust lossy decoding.
+  std::string out;
+  out.reserve(bytes.size());
+  const auto* q = reinterpret_cast<const std::uint8_t*>(bytes.data());
+  for (std::size_t i = 0; i < bytes.size();) {
+    const Utf8Step step = decode_utf8_step(q + i, bytes.size() - i);
+    if (step.len == 0) {
+      std::size_t invalid_len = 1;
+      const std::uint8_t b0 = q[i];
+      int need = 0;
+      std::uint8_t lo2 = 0x80, hi2 = 0xBF;
+      if (b0 >= 0xC2 && b0 <= 0xDF) need = 1;
+      else if (b0 >= 0xE0 && b0 <= 0xEF) {
+        need = 2;
+        if (b0 == 0xE0) lo2 = 0xA0;
+        else if (b0 == 0xED) hi2 = 0x9F;
+      } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+        need = 3;
+        if (b0 == 0xF0) lo2 = 0x90;
+        else if (b0 == 0xF4) hi2 = 0x8F;
+      }
+      if (need > 0) {
+        std::size_t cont = 0;
+        const std::size_t avail = bytes.size() - i - 1;
+        for (std::size_t k = 0; k < avail && cont < std::size_t(need); ++k) {
+          const std::uint8_t b = q[i + 1 + k];
+          const bool ok = (cont == 0) ? (b >= lo2 && b <= hi2) : (b >= 0x80 && b <= 0xBF);
+          if (!ok) break;
+          ++cont;
+        }
+        invalid_len = 1 + cont;
+      }
+      out.append("\xEF\xBF\xBD");
+      i += invalid_len;
+    } else {
+      out.append(bytes.data() + i, step.len);
+      i += step.len;
+    }
+  }
+  return out;
+}
+
 std::optional<std::int32_t> Tokenizer::find_special_id(std::string_view token) const {
   for (const auto& [tok, id] : added_) {
     if (tok == token) return id;

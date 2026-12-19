@@ -81,8 +81,8 @@ Run the native smoke checks:
 
 The engine binary is `hip/build/engine/rf_cli`. See [`hip/README.md`](hip/README.md)
 and [`hip/RESULTS.md`](hip/RESULTS.md) for kernel details, verified commands
-and full log/quality evidence. A verified production render command (4
-reference images, 311 frames) is:
+and full log/quality evidence. A verified V8 parity render command (short
+known dialogue, 5 frames) is:
 
 ```bash
 export TELA_MODELS=/path/to/riverflash-models
@@ -92,45 +92,66 @@ export TELA_MODELS=/path/to/riverflash-models
   --lora none \
   --dwd-adapter pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors \
   --sampler piflow --steps 2 --shift 12/3 --cfg 1.0 \
-  --text-encoder qwen3vl_8b_int8_convrot.safetensors \
-  --plato-key "$TELA_MODELS/plato_keys/qwen3vl_8b_to_h3_32b_ridge.safetensors" \
-  --video-vae minimax_h3_video_vae_int8_convrot.safetensors \
-  --ref refs/refs_pair_1.png --ref refs/refs_pair_2.png \
-  --ref refs/refs_pair_3.png --ref refs/refs_pair_4.png \
-  --size 832x480 --frames 311 --audio generate --seed 42 \
-  --prompt @prompt.txt --preview off \
-  --spark on --spark-min-rows 4096 --spark-warmup 0 --qkv-chunk off \
-  -o riverflash_prod_311f.mp4
+  --text-encoder qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors \
+  --plato-key "$TELA_MODELS/plato_keys/minimax_h3_32b_pk_lora_vision_qwen3.8_27b.safetensors" \
+  --video-vae minimax_h3_lynnreal_light_vae_int8_convrot.safetensors \
+  --attention-profile v8 \
+  --size 320x192 --frames 5 --audio generate --seed 42 \
+  --prompt "A young woman says: 'Hello, it's so good to see you again.'" \
+  --preview off -o riverflash_v8_5f.mp4
 ```
+
+The token0 sink (`plato_keys/h3_qwen32b_token0_sink.safetensors`) is loaded
+automatically from the Plato key directory for the Qwen3.8 encoder.
 
 ## Model requirements
 
 RiverFlash hosts no checkpoints in this repository or in the Hugging Face
 repository; the Hugging Face repo contains only documentation, configs and
 tensor-layout manifests. Obtain every checkpoint from its upstream source
-under its own license (see [`MODELS.md`](MODELS.md)). The verified production
-stack was:
+under its own license (see [`MODELS.md`](MODELS.md)). The verified V8 native
+stack is:
 
 | Role | Checkpoint file | Size | Notes |
 |---|---|---:|---|
-| DiT (FL2VA, DWD base) | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 20,970,379,616 B (19.5 GiB) | INT8 ConvRot; SHA-256 `e889202c...`; manifest on HF |
-| DiT (Ref2VA) | `minimax_h3_ref2va_pruned_int8_convrot.safetensors` | 20,970,379,616 B (19.5 GiB) | INT8 ConvRot; SHA-256 `9255f52b...`; manifest on HF |
-| Text encoder | `qwen3vl_8b_int8_convrot.safetensors` | 9,350,798,360 B (8.7 GiB) | Qwen3-VL 8B donor, used with Plato key |
-| Plato key | `qwen3vl_8b_to_h3_32b_ridge.safetensors` | 83,981,564 B (80 MiB) | 8B→H3 5120-d calibration key |
-| Video VAE | `minimax_h3_video_vae_int8_convrot.safetensors` | 2,811,065,184 B (2.6 GiB) | Used as reference encoder; decoder bypassed on DWD path |
+| DiT (FL2VA, DWD base) | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` | 20,970,379,616 B (19.5 GiB) | INT8 ConvRot; same base for the FL2VA and Ref2VA V8 apps; SHA-256 `e889202c...`; manifest on HF |
+| Text encoder | `qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors` | 17,898,990,032 B (16.7 GiB) | Native Qwen3.8 27B hybrid GDN/GatedAttention W4A8 ConvRot, vision tower + Plato LoRA/taps |
+| Plato key | `plato_keys/minimax_h3_32b_pk_lora_vision_qwen3.8_27b.safetensors` | 859,268,668 B (820 MiB) | Qwen3.8→H3 5120-d projection, vision LoRA and taps |
+| Plato token0 sink | `plato_keys/h3_qwen32b_token0_sink.safetensors` | 20,648 B | Forced-segmentation token-0 sink; loaded automatically |
+| Video VAE | `minimax_h3_lynnreal_light_vae_int8_convrot.safetensors` | 2,137,493,384 B (2.0 GiB) | LynnReal Light INT8 ConvRot; reference encoder, decoder bypassed on the DWD path |
 | Audio VAE | `minimax_h3_audio_vae_fp32.safetensors` | 605,254,808 B (577 MiB) | 32 kHz stereo audio |
-| Ref2VA LoRA | `pika_h3_flex_ref2va_v1_bf16.safetensors` | 1,956,172,304 B (1.8 GiB) | Folded at load |
 | DWD adapter | `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` (also 4-step variant) | 2,192,176,240 B (2.0 GiB) each | pi-H3 1.5; 8-layer DWD head bypasses video VAE decode |
 
-The full verified stack (both 20 GB DiTs, text encoder, both VAE models, LoRA
-and both DWD adapters) occupies about **57 GiB** on disk. The production
-311-frame run peaked at **21.88 GiB** pipeline VRAM (unified memory on this
-host) and **1.76 GiB** host RSS. Smaller-memory hosts have not been validated.
-Model checkpoint formats, tensor layouts and SHA-256 hashes are documented in
-[`MODELS.md`](MODELS.md) and the
+The V8 stack (one 19.5 GiB DiT, Qwen3.8 encoder, Plato key + sink, LynnReal
+Light VAE, audio VAE and both DWD adapters) occupies about **45 GiB** on disk.
+The legacy Qwen3-VL 8B + ridge-key + official video VAE stack remains available
+for the older Ref2VA/video-VAE profiles (`minimax_h3_ref2va_pruned_int8_convrot`
+and `pika_h3_flex_ref2va_v1_bf16`), but the V8 Riverfield apps do not use them.
+The 311-frame legacy production run peaked at **21.88 GiB** pipeline VRAM
+(unified memory on this host) and **1.76 GiB** host RSS; smaller-memory hosts
+have not been validated. Model checkpoint formats, tensor layouts and SHA-256
+hashes are documented in [`MODELS.md`](MODELS.md) and the
 [Hugging Face compatibility manifest](https://huggingface.co/BlackRiverAI/RiverFlash/blob/main/model-compatibility.md).
 
 ## Production benchmarks
+
+### V8 native workflow (current)
+
+The V8 workflow uses the FL2VA INT8 ConvRot DiT with the pi-H3 1.5 DWD
+adapter selected by step count (2-step or 4-step), pi-Flow (`euler`,
+`shift 12/3`, `cfg 1.0`), Qwen3.8 27B W4A8 + Plato key/token0 sink, LynnReal
+Light VAE and the native V8 attention stack. Below `min_seq_len=8192` rows the
+DiT uses the vendored Comfy Kitchen HIP SageAttention INT8 dense kernel
+(`ck.int8_attention`); at or above it the V8 SLA + BlockSparse stack applies.
+On a 320x192, 5-frame, seed-42 fixture with
+`A young woman says: 'Hello, it's so good to see you again.'`, the generated
+audio is transcribed identically by `whisper-turbo` for RiverFlash and
+ComfyUI (`Hello, it's so good to see you again.`). Latent cosine similarity
+against the ComfyUI V8 graph is **0.9599 video / 0.9849 audio**; against the
+ComfyUI graph forced to the PyTorch dense backend it is **0.9765 / 0.9659**.
+The 56-frame dialogue render also transcribes identically on both engines.
+
+### Legacy Qwen3-VL 8B benchmark (historical)
 
 Measured single-run results on the validated host above. The production
 workload is **832x480, 24 fps, 311 frames (12.958333 s)** with 4 reference

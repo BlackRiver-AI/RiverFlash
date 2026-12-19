@@ -7,6 +7,7 @@
 #include "core/safetensors.h"
 #include "kernels/linear/blas.h"
 
+#include <cblas.h>
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -330,6 +331,52 @@ void PlatoKey::project_rows(const PlatoAffine& affine, const float* d_weight, st
       }
     }
   }
+}
+
+void PlatoKey::project_rows_f32(const PlatoAffine& affine, std::span<const float> states,
+                                std::span<const int> row_indices, float* out) const {
+  if (row_indices.empty()) return;
+  const int m = static_cast<int>(row_indices.size());
+  std::vector<float> centered(std::size_t(m) * d_source_);
+  std::vector<float> projected(std::size_t(m) * d_target_);
+  for (int i = 0; i < m; ++i) {
+    const float* src = states.data() + std::size_t(row_indices[i]) * d_source_;
+    for (int k = 0; k < d_source_; ++k) centered[std::size_t(i) * d_source_ + k] = src[k] - affine.mu_x[k];
+  }
+  // V8's Plato patch projects the CLIP conditioning on ComfyUI's CPU
+  // intermediate device. GPU SGEMM changes some later BF16 rounding decisions.
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, d_target_, d_source_, contrast_,
+              centered.data(), d_source_, affine.weight.data(), d_source_, 0.0f, projected.data(), d_target_);
+  for (int i = 0; i < m; ++i) {
+    float* dst = out + std::size_t(row_indices[i]) * d_target_;
+    for (int j = 0; j < d_target_; ++j) dst[j] = projected[std::size_t(i) * d_target_ + j] + affine.mu_y[j];
+  }
+}
+
+std::vector<float> PlatoKey::project_f32(std::span<const float> states, std::span<const std::uint8_t> tags) const {
+  if (empty()) throw std::runtime_error("PlatoKey::project_f32: key is not loaded");
+  if (states.empty()) return {};
+  if ((states.size() % std::size_t(d_source_)) != 0) {
+    throw std::invalid_argument("PlatoKey::project_f32: states length " + std::to_string(states.size()) +
+                                " is not divisible by source hidden dim " + std::to_string(d_source_));
+  }
+  const int rows = static_cast<int>(states.size() / std::size_t(d_source_));
+  if (!tags.empty() && tags.size() != std::size_t(rows)) {
+    throw std::invalid_argument("PlatoKey::project_f32: tags size " + std::to_string(tags.size()) + " != rows " +
+                                std::to_string(rows));
+  }
+  std::vector<float> out(std::size_t(rows) * std::size_t(d_target_));
+  std::vector<int> all_rows(static_cast<std::size_t>(rows));
+  std::iota(all_rows.begin(), all_rows.end(), 0);
+  project_rows_f32(text_, states, all_rows, out.data());
+  if (has_vision() && !tags.empty()) {
+    std::vector<int> vision_rows;
+    for (int r = 0; r < rows; ++r) {
+      if (tags[std::size_t(r)] == 0) vision_rows.push_back(r);
+    }
+    project_rows_f32(vision_, states, vision_rows, out.data());
+  }
+  return out;
 }
 
 std::vector<__hip_bfloat16> PlatoKey::project(std::span<const __hip_bfloat16> states, std::span<const std::uint8_t> tags,

@@ -1,6 +1,8 @@
+import http.client
 import json
 import sys
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -12,6 +14,7 @@ import riverflash_console as console  # noqa: E402
 
 
 JOB_ID = "20261218-203533463-d34e"
+RUNNING_ID = "20261218-210000000-abcd"
 RELAY_ID = "20261218-171921358-769c"
 COMFY_ID = "20261218-203657722-9fb0"
 LOG_TEXT = """[tela:progress] stage=encode_start step=0 steps=2 block=0 blocks=50 frames=73 width=864 height=480 stage_ms=0.000
@@ -136,6 +139,38 @@ def running_entry():
         "outputs": [], "error": None,
         "progress": {"value": 0.5, "step": 1, "steps": 2, "node": "H3 DWD pi-Flow sampling"},
     }
+
+
+def read_sse_event(response):
+    """Read one SSE event or keepalive comment from an http.client response."""
+    event = None
+    data = []
+    while True:
+        raw = response.readline()
+        if not raw:
+            return None, None
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line == "":
+            if event is not None or data:
+                payload = json.loads("\n".join(data)) if data else None
+                return event, payload
+            continue
+        if line.startswith(":"):
+            return "__comment__", line
+        if line.startswith("event:"):
+            event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data.append(line.split(":", 1)[1].lstrip())
+        # retry: and other fields are ignored
+
+
+def wait_active_streams(service, expected=0, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if service.active_streams() == expected:
+            return True
+        time.sleep(0.02)
+    return service.active_streams() == expected
 
 
 class StubRiverfield(BaseHTTPRequestHandler):
@@ -406,6 +441,166 @@ class ConsoleTests(unittest.TestCase):
             script = response.read().decode()
         self.assertIn("Cancel via scheduler", script)
         self.assertIn("compiled-box", script)
+
+    def test_sse_snapshot_headers_payload_and_disconnect_cleanup(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.console_port, timeout=5)
+        connection.request("GET", f"/api/events?job={JOB_ID}&status=all&engine=all")
+        response = connection.getresponse()
+        try:
+            self.assertEqual(response.status, 200)
+            self.assertTrue(response.headers.get("Content-Type", "").startswith("text/event-stream"))
+            self.assertIn("no-cache", response.headers.get("Cache-Control", ""))
+            self.assertIn("keep-alive", response.headers.get("Connection", "").lower())
+            self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
+            self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
+            self.assertIn("connect-src 'self'", response.headers.get("Content-Security-Policy", ""))
+            self.assertGreaterEqual(self.console.service.active_streams(), 1)
+            event, payload = read_sse_event(response)
+            self.assertEqual(event, "snapshot")
+            self.assertEqual(payload["schema"], "riverflash-console-events-v1")
+            self.assertEqual(payload["type"], "snapshot")
+            self.assertEqual(payload["selected_job_id"], JOB_ID)
+            self.assertEqual(payload["overview"]["schema"], "riverflash-console-overview-v1")
+            self.assertTrue(payload["overview"]["connected"])
+            self.assertIn("metrics", payload["overview"])
+            self.assertEqual(payload["jobs"]["schema"], "riverflash-console-jobs-v1")
+            self.assertGreaterEqual(payload["jobs"]["count"], 1)
+            self.assertEqual(payload["detail"]["job"]["id"], JOB_ID)
+            self.assertTrue(payload["detail"]["logs"]["available"])
+            self.assertEqual(payload["detail"]["logs"]["latest_progress"]["stage"], "done")
+            self.assertEqual(payload["detail"]["media"][0]["url"], f"/media/{JOB_ID}/out-01.mp4")
+            self.assertEqual(payload["errors"], [])
+        finally:
+            response.close()
+            connection.close()
+        self.assertTrue(wait_active_streams(self.console.service))
+
+    def test_sse_keepalive_and_incremental_events(self):
+        server = console.create_server(
+            "127.0.0.1", 0, f"http://127.0.0.1:{self.river_port}",
+            sse_interval=0.1, sse_keepalive=0.25,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        original_entries = StubRiverfield.entries
+        try:
+            StubRiverfield.entries = [running_entry(), compiled_entry()]
+            connection.request("GET", f"/api/events?job={RUNNING_ID}")
+            response = connection.getresponse()
+            try:
+                self.assertEqual(response.status, 200)
+                event, payload = read_sse_event(response)
+                self.assertEqual(event, "snapshot")
+                self.assertEqual(payload["selected_job_id"], RUNNING_ID)
+                self.assertEqual(payload["detail"]["job"]["id"], RUNNING_ID)
+                # Mutate the upstream job to force incremental overview/jobs/detail events.
+                running = next(row for row in StubRiverfield.entries if row["id"] == RUNNING_ID)
+                running["progress"] = {"value": 0.75, "step": 2, "steps": 2, "node": "Step 2"}
+                seen = {}
+                deadline = time.monotonic() + 4.0
+                while time.monotonic() < deadline and len(seen) < 3:
+                    event, payload = read_sse_event(response)
+                    if event == "overview":
+                        active = payload.get("active_jobs") or []
+                        if active and active[0].get("progress", {}).get("percent") == 75.0:
+                            seen["overview"] = payload
+                    elif event == "jobs":
+                        row = next((j for j in payload.get("jobs", []) if j.get("id") == RUNNING_ID), None)
+                        if row and row.get("progress", {}).get("percent") == 75.0:
+                            seen["jobs"] = payload
+                    elif event == "detail":
+                        if payload.get("job", {}).get("progress", {}).get("percent") == 75.0:
+                            self.assertIn("logs", payload)
+                            seen["detail"] = payload
+                self.assertEqual(set(seen), {"overview", "jobs", "detail"})
+            finally:
+                response.close()
+                connection.close()
+            self.assertTrue(wait_active_streams(server.service))
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+            StubRiverfield.entries = original_entries
+
+    def test_sse_keeps_streaming_keepalive_comments(self):
+        server = console.create_server(
+            "127.0.0.1", 0, f"http://127.0.0.1:{self.river_port}",
+            sse_interval=5.0, sse_keepalive=0.05,
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            connection.request("GET", "/api/events")
+            response = connection.getresponse()
+            try:
+                self.assertEqual(response.status, 200)
+                event, payload = read_sse_event(response)
+                self.assertEqual(event, "snapshot")
+                self.assertIsNone(payload["selected_job_id"])
+                comment = None
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    event, payload = read_sse_event(response)
+                    if event == "__comment__":
+                        comment = payload
+                        break
+                self.assertEqual(comment, ": keepalive")
+            finally:
+                response.close()
+                connection.close()
+            self.assertTrue(wait_active_streams(server.service))
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+
+    def test_sse_route_rejects_non_loopback_host_invalid_job_and_wrong_method(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.console_port, timeout=5)
+        connection.request("GET", "/api/events", headers={"Host": "evil.example"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 403)
+        body = json.loads(response.read().decode())
+        self.assertEqual(body["code"], "FORBIDDEN_HOST")
+        connection.close()
+        for path in (f"/api/events?job=bad", "/events?job=not-valid"):
+            with self.assertRaises(urllib.error.HTTPError) as context:
+                urllib.request.urlopen(self.base + path)
+            self.assertEqual(context.exception.code, 400, path)
+            self.assertEqual(json.loads(context.exception.read().decode())["code"], "INVALID_JOB_ID")
+        request = urllib.request.Request(self.base + "/api/events", data=b"{}", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            urllib.request.urlopen(request)
+        self.assertEqual(context.exception.code, 405)
+
+    def test_static_js_uses_sse_incremental_dom_and_persistent_media(self):
+        with urllib.request.urlopen(self.base + "/static/app.js") as response:
+            script = response.read().decode()
+        self.assertIn("new EventSource", script)
+        self.assertIn("/api/events", script)
+        self.assertIn("scheduleReconnect", script)
+        self.assertIn("startFallbackPolling", script)
+        self.assertIn("refreshIncremental", script)
+        self.assertIn("console_error", script)
+        self.assertNotIn("setInterval", script)
+        self.assertNotIn("innerHTML", script)
+        self.assertNotIn("insertAdjacentHTML", script)
+        self.assertIn("reconcileKeyed", script)
+        self.assertIn("metricKey", script)
+        self.assertIn("data-media-slot", script)
+        self.assertIn("mediaCache", script)
+        self.assertIn("mediaState", script)
+        self.assertIn("rememberMediaState", script)
+        self.assertIn("restoreMediaState", script)
+        self.assertIn("pauseMediaElement", script)
+        self.assertIn("preserveScroll", script)
+        self.assertIn("setTab", script)
+        self.assertIn("h(\"video\"", script)
+        self.assertIn("h(\"audio\"", script)
 
 
 if __name__ == "__main__":

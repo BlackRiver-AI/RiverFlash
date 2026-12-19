@@ -27,12 +27,16 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/library_types.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -53,6 +57,177 @@ constexpr int k_w4_group = 128, k_w4_out_group = 64;
 constexpr std::size_t k_pinned_io_bytes = std::size_t(128) << 20;
 constexpr std::size_t k_max_pinned_io_bytes = std::size_t(256) << 20;
 constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
+constexpr int k_max_decoder_layers = 1024;
+
+struct VaeMetadata {
+  std::optional<int> decoder_layers, decoder_heads, decoder_head_dim, decoder_reg_tokens, decoder_ffn_mult;
+  std::optional<double> decoder_rope_theta, decoder_rope_dim_ratio, decoder_norm_eps;
+  std::optional<std::vector<float>> latents_mean, latents_std;
+};
+
+void take_int_field(const nlohmann::json& obj, const char* key, std::optional<int>& dst, int lo, int hi) {
+  if (dst) return;
+  const auto it = obj.find(std::string(key));
+  if (it == obj.end()) return;
+  if (it->is_number_unsigned()) {
+    const std::uint64_t value = it->get<std::uint64_t>();
+    if (value >= static_cast<std::uint64_t>(lo) && value <= static_cast<std::uint64_t>(hi)) dst = int(value);
+  } else if (it->is_number_integer()) {
+    const std::int64_t value = it->get<std::int64_t>();
+    if (value >= std::int64_t(lo) && value <= std::int64_t(hi)) dst = int(value);
+  }
+}
+
+void take_float_field(const nlohmann::json& obj, const char* key, std::optional<double>& dst) {
+  if (dst) return;
+  const auto it = obj.find(std::string(key));
+  if (it == obj.end() || !it->is_number()) return;
+  const double value = it->get<double>();
+  if (std::isfinite(value)) dst = value;
+}
+
+void take_float_array(const nlohmann::json& obj, const char* key, std::optional<std::vector<float>>& dst,
+                      std::size_t expected_size) {
+  if (dst) return;
+  const auto it = obj.find(std::string(key));
+  if (it == obj.end() || !it->is_array() || it->size() != expected_size) return;
+  std::vector<float> values;
+  values.reserve(expected_size);
+  for (const auto& entry : *it) {
+    if (!entry.is_number()) return;
+    const double value = entry.get<double>();
+    if (!std::isfinite(value)) return;
+    values.push_back(static_cast<float>(value));
+  }
+  dst = std::move(values);
+}
+
+void extract_vae_metadata(const nlohmann::json& j, VaeMetadata& out, int depth);
+
+void extract_vae_metadata_text(std::string_view text, VaeMetadata& out, int depth) {
+  try {
+    const nlohmann::json parsed = nlohmann::json::parse(text);
+    extract_vae_metadata(parsed, out, depth + 1);
+  } catch (...) {
+  }
+}
+
+void extract_vae_metadata(const nlohmann::json& j, VaeMetadata& out, int depth) {
+  if (depth > 8) return;
+  if (j.is_string()) {
+    extract_vae_metadata_text(j.get_ref<const std::string&>(), out, depth);
+    return;
+  }
+  if (!j.is_object()) return;
+  take_int_field(j, "decoder_num_layers", out.decoder_layers, 1, k_max_decoder_layers);
+  take_int_field(j, "decoder_num_attention_heads", out.decoder_heads, 1, 4096);
+  take_int_field(j, "decoder_attention_head_dim", out.decoder_head_dim, 1, 4096);
+  take_int_field(j, "decoder_num_register_tokens", out.decoder_reg_tokens, 1, 256);
+  take_int_field(j, "decoder_ffn_mult", out.decoder_ffn_mult, 1, 256);
+  take_float_field(j, "decoder_rope_theta", out.decoder_rope_theta);
+  take_float_field(j, "decoder_rope_dim_ratio", out.decoder_rope_dim_ratio);
+  take_float_field(j, "decoder_norm_eps", out.decoder_norm_eps);
+  take_float_array(j, "latents_mean", out.latents_mean, k_latent_channels);
+  take_float_array(j, "latents_std", out.latents_std, k_latent_channels);
+  if (const auto it = j.find("vit_decoder_kwargs"); it != j.end()) {
+    if (it->is_object()) {
+      take_int_field(*it, "num_layers", out.decoder_layers, 1, k_max_decoder_layers);
+      take_int_field(*it, "heads", out.decoder_heads, 1, 4096);
+      take_int_field(*it, "dim_head", out.decoder_head_dim, 1, 4096);
+      take_float_field(*it, "rope_theta", out.decoder_rope_theta);
+      take_float_field(*it, "rope_dim_ratio", out.decoder_rope_dim_ratio);
+    }
+    extract_vae_metadata(*it, out, depth + 1);
+  }
+  for (const char* key : {"source_config", "minimax_h3_video_vae", "config"}) {
+    const auto it = j.find(std::string(key));
+    if (it != j.end()) extract_vae_metadata(*it, out, depth + 1);
+  }
+}
+
+VaeMetadata read_vae_metadata(const Safetensors& st) {
+  VaeMetadata out;
+  auto consume = [&](const std::string& text) {
+    try {
+      extract_vae_metadata(nlohmann::json::parse(text), out, 0);
+    } catch (...) {
+    }
+  };
+  const auto& metadata = st.metadata();
+  constexpr std::string_view preferred[] = {"source_config", "minimax_h3_video_vae", "config"};
+  for (std::string_view key : preferred) {
+    const auto it = metadata.find(std::string(key));
+    if (it != metadata.end()) consume(it->second);
+  }
+  for (const auto& [key, value] : metadata) {
+    if (key == "source_config" || key == "minimax_h3_video_vae" || key == "config") continue;
+    consume(value);
+  }
+  return out;
+}
+
+int detect_decoder_layers_from_weights(const Safetensors& st) {
+  constexpr std::string_view k_prefix = "decoder.transformer_blocks.";
+  int max_index = -1;
+  for (const std::string& name : st.names()) {
+    if (name.size() <= k_prefix.size() || name.compare(0, k_prefix.size(), k_prefix) != 0) continue;
+    const char* begin = name.data() + k_prefix.size();
+    const char* end = name.data() + name.size();
+    int index = 0;
+    const auto [ptr, ec] = std::from_chars(begin, end, index);
+    if (ec != std::errc{} || ptr == begin || index < 0 || ptr >= end || *ptr != '.') continue;
+    max_index = std::max(max_index, index);
+  }
+  return max_index >= 0 ? max_index + 1 : 0;
+}
+
+int resolve_decoder_layers(const Safetensors& st, const VaeMetadata& meta) {
+  const int key_layers = detect_decoder_layers_from_weights(st);
+  if (key_layers > k_max_decoder_layers)
+    throw std::runtime_error(st.path().string() + ": video VAE decoder has " + std::to_string(key_layers) +
+                             " transformer blocks (max " + std::to_string(k_max_decoder_layers) + ")");
+  if (meta.decoder_layers) {
+    if (key_layers > 0 && key_layers != *meta.decoder_layers)
+      throw std::runtime_error(st.path().string() + ": video VAE metadata decoder_num_layers=" +
+                               std::to_string(*meta.decoder_layers) +
+                               " does not match checkpoint weight keys (" + std::to_string(key_layers) +
+                               " transformer blocks)");
+    return *meta.decoder_layers;
+  }
+  return key_layers > 0 ? key_layers : k_dec_layers_default;
+}
+
+[[noreturn]] void fail_decoder_config(const std::filesystem::path& checkpoint, const char* field,
+                                      const std::string& got, const std::string& expected) {
+  throw std::runtime_error(checkpoint.string() + ": unsupported video VAE decoder configuration: " + field + "=" +
+                           got + " (expected " + expected + ")");
+}
+
+void validate_decoder_config(const VaeMetadata& meta, const std::filesystem::path& checkpoint) {
+  auto check_int = [&](const std::optional<int>& value, int expected, const char* field) {
+    if (value && *value != expected)
+      fail_decoder_config(checkpoint, field, std::to_string(*value), std::to_string(expected));
+  };
+  auto check_float = [&](const std::optional<double>& value, double expected, double tol, const char* field) {
+    if (value && std::abs(*value - expected) > tol)
+      fail_decoder_config(checkpoint, field, std::to_string(*value), std::to_string(expected));
+  };
+  check_int(meta.decoder_heads, k_dec_heads, "decoder_num_attention_heads");
+  check_int(meta.decoder_head_dim, k_dec_head_dim, "decoder_attention_head_dim");
+  check_int(meta.decoder_reg_tokens, k_dec_reg_tokens, "decoder_num_register_tokens");
+  check_int(meta.decoder_ffn_mult, k_dec_ff_dim / k_dec_dim, "decoder_ffn_mult");
+  check_float(meta.decoder_rope_theta, double(k_dec_rope_theta), 1e-4, "decoder_rope_theta");
+  check_float(meta.decoder_rope_dim_ratio, double(k_dec_rope_pairs) * 2.0 / double(k_dec_head_dim), 1e-4,
+              "decoder_rope_dim_ratio");
+  check_float(meta.decoder_norm_eps, double(k_dec_eps), 1e-9, "decoder_norm_eps");
+}
+
+int checkpoint_decoder_layers(const std::filesystem::path& checkpoint) {
+  const Safetensors st(checkpoint);
+  const VaeMetadata meta = read_vae_metadata(st);
+  validate_decoder_config(meta, checkpoint);
+  return resolve_decoder_layers(st, meta);
+}
 
 int attn_micro_batch(int b_max) {
   return linear::device_l2_bytes() >= (std::size_t(32) << 20) ? std::min(4, b_max) : b_max;
@@ -95,13 +270,17 @@ constexpr bool uses_flash_attn(DecodePrecision prec) noexcept {
   return prec == DecodePrecision::int8_bf16 || prec == DecodePrecision::fp16;
 }
 
-StaticWeights carve_video_static(Bump& b) {
+StaticWeights carve_video_static(Bump& b, int num_layers) {
   StaticWeights sw{};
-  carve_vit_static(b, sw, {k_dec_layers, k_dec_dim, k_dec_reg_tokens, k_dec_proj_out_dim});
+  carve_vit_static(b, sw, {num_layers, k_dec_dim, k_dec_reg_tokens, k_dec_proj_out_dim});
   return sw;
 }
 
-std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_video_static(b); return b.bytes(); }
+std::size_t static_weights_bytes(int num_layers) {
+  Bump b = Bump::measure();
+  carve_video_static(b, num_layers);
+  return b.bytes();
+}
 std::size_t layer_slot_bytes(DecodePrecision prec) {
   Bump b = Bump::measure();
   if (prec == DecodePrecision::fp16) (void)VitFp16Layer::carve(b, k_dec_dim, k_dec_ff_dim);
@@ -273,10 +452,10 @@ struct BlendBuffers {
 };
 
 PersistentDecode carve_persistent(nn::Ctx& c, const DecodePlan& p, std::size_t static_bytes, std::size_t slot_bytes,
-                                  bool resident_layers, bool is_bf16_attn) {
+                                  int num_layers, bool resident_layers, bool is_bf16_attn) {
   PersistentDecode s;
   s.dev_static = static_cast<std::byte*>(c.alloc_ws(static_bytes).data);
-  if (resident_layers) s.dev_layers = static_cast<std::byte*>(c.alloc_ws(std::size_t(k_dec_layers) * slot_bytes).data);
+  if (resident_layers) s.dev_layers = static_cast<std::byte*>(c.alloc_ws(std::size_t(num_layers) * slot_bytes).data);
   else s.dev_ring = static_cast<std::byte*>(c.alloc_ws(std::size_t(k_ring_slots) * slot_bytes).data);
   s.dev_blas_ws = c.alloc_ws(k_blas_ws_bytes).data;
   if (!p.single_tile) s.dev_prev_overlap = c.alloc<__half>(k_frame_overlap * k_rgb_channels * p.H, p.W).data;
@@ -454,10 +633,11 @@ void run_transformer_layer(nn::Ctx& c, int l, const StaticWeights& sw, const Lay
 }
 
 template <bool IsInt4>
-void run_layer(nn::Ctx& c, int l, const StaticWeights& sw, const Layer& lw, const PersistentDecode& pers,
-               nn::Tensor<__half> x_buf, void* buf_cur, void* buf_alt, int B, int ff_slice, int rows_per_tile,
-               int total_rows, int attn_batch, bool is_bf16_attn) {
-  const float* next_n1 = (l + 1 < k_dec_layers && sw.norm1) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
+void run_layer(nn::Ctx& c, int l, int num_layers, const StaticWeights& sw, const Layer& lw,
+               const PersistentDecode& pers, nn::Tensor<__half> x_buf, void* buf_cur, void* buf_alt, int B,
+               int ff_slice, int rows_per_tile, int total_rows, int attn_batch, bool is_bf16_attn) {
+  const float* next_n1 =
+      (l + 1 < num_layers && sw.norm1) ? (sw.norm1 + std::size_t(l + 1) * k_dec_dim) : nullptr;
   const int ab = (attn_batch > 0) ? std::min(attn_batch, B) : B;
   run_transformer_layer<IsInt4>(
       c, l, sw, lw, x_buf, buf_cur, buf_alt, total_rows, std::min(ff_slice, B) * rows_per_tile, next_n1,
@@ -517,9 +697,9 @@ AcquiredSlot acquire_layer_slot(Ring* ring, const gpu::Event* layer_ready, std::
 }
 
 void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, DecodePrecision precision, int pass_idx,
-                   const PersistentDecode& pers, std::size_t static_bytes, std::size_t slot_bytes, int B, int ff_slice,
-                   int attn_batch, int T, int H_lat, int W_lat, bool apply_post_quant, int kept_count,
-                   __half* out_tiles_fp16, DecodeTap* tap) {
+                   int num_layers, const PersistentDecode& pers, std::size_t static_bytes, std::size_t slot_bytes,
+                   int B, int ff_slice, int attn_batch, int T, int H_lat, int W_lat, bool apply_post_quant,
+                   int kept_count, __half* out_tiles_fp16, DecodeTap* tap) {
   const bool is_fp16 = (precision == DecodePrecision::fp16);
   const bool is_int4 = (precision == DecodePrecision::int4);
   const bool is_flash = uses_flash_attn(precision);
@@ -530,7 +710,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
   if (!c.is_measuring()) {
     launch_build_rope(is_flash ? B : 1, T, H_lat, W_lat, pers.buf_rope, pers.buf_segs, c.stream);
     Bump sb = Bump::over(pers.dev_static, static_bytes);
-    sw = carve_video_static(sb);
+    sw = carve_video_static(sb, num_layers);
   }
 
   auto batch_scope = c.scope();
@@ -547,11 +727,11 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
       if (is_fp16)
         run_layer_fp16(c, l, sw, VitFp16Layer::carve(lb, k_dec_dim, k_dec_ff_dim), pers, x, B, ff_cap);
       else if (is_int4)
-        run_layer<true>(c, l, sw, Layer::carve(lb, true), pers, x, cur, alt, B, ff_slice, rows_per_tile, total_rows,
-                        attn_batch, false);
+        run_layer<true>(c, l, num_layers, sw, Layer::carve(lb, true), pers, x, cur, alt, B, ff_slice, rows_per_tile,
+                        total_rows, attn_batch, false);
       else
-        run_layer<false>(c, l, sw, Layer::carve(lb, false), pers, x, cur, alt, B, ff_slice, rows_per_tile, total_rows,
-                         attn_batch, is_flash);
+        run_layer<false>(c, l, num_layers, sw, Layer::carve(lb, false), pers, x, cur, alt, B, ff_slice, rows_per_tile,
+                         total_rows, attn_batch, is_flash);
     };
 
     if (c.is_measuring()) {
@@ -566,15 +746,15 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
 
       std::vector<__half> tap_row_h;
       if (tap) {
-        tap->blocks.resize(std::size_t(k_dec_layers) * rows_per_tile * k_dec_dim);
+        tap->blocks.resize(std::size_t(num_layers) * rows_per_tile * k_dec_dim);
         tap_row_h.resize(std::size_t(rows_per_tile) * k_dec_dim);
       }
 
       gpu::PaceWindow pace_window;
-      for (int l = 0; l < k_dec_layers; ++l) {
+      for (int l = 0; l < num_layers; ++l) {
         {
           auto acq = acquire_layer_slot(ring, layer_ready, pers.dev_layers, slot_bytes, l,
-                                        pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
+                                        pass_idx * num_layers + l, pass_idx == 0, c.stream);
           Bump lb = Bump::over(acq.ptr, slot_bytes);
           run_one(l, lb, buf_cur, buf_alt);
         }
@@ -629,11 +809,11 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
   }
 }
 
-std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::size_t slot_bytes, bool resident,
-                           DecodePrecision precision, bool need_f32) {
+std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::size_t slot_bytes, int num_layers,
+                           bool resident, DecodePrecision precision, bool need_f32) {
   nn::Ctx c = nn::Ctx::measure();
   const PersistentDecode pers =
-      carve_persistent(c, p, static_bytes, slot_bytes, resident, uses_flash_attn(precision));
+      carve_persistent(c, p, static_bytes, slot_bytes, num_layers, resident, uses_flash_attn(precision));
   DecodeTap dummy_tap;
   auto measure_emit = [&] {
     auto emit_scope = c.scope();
@@ -641,8 +821,8 @@ std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::s
     if (need_f32) c.alloc<float>(k_clip_length * p.H, p.W * k_rgb_channels);
   };
   auto run_vit = [&] {
-    run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
-                  p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
+    run_vit_batch(c, nullptr, nullptr, precision, 0, num_layers, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice,
+                  p.attn_batch, p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
                   p.single_tile ? &dummy_tap : nullptr);
   };
   if (!p.single_tile && p.blend_per_batch) {
@@ -669,19 +849,19 @@ std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_byte
 }
 
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
-                                  DecodePrecision precision, std::size_t limit_bytes, bool need_f32) {
+                                  int num_layers, DecodePrecision precision, std::size_t limit_bytes, bool need_f32) {
   const bool is_int4 = (precision == DecodePrecision::int4);
   const bool is_fp16 = (precision == DecodePrecision::fp16);
   const int def_ff = is_fp16 ? k_fp16_ff_tile_slice : k_ff_tile_slice;
   const DecodePlan full = make_decode_plan(t, h_lat, w_lat, false, k_max_tile_batch, def_ff);
-  const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, precision, need_f32);
+  const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, num_layers, true, precision, need_f32);
   if (full_bytes <= limit_bytes) return {full, true, full_bytes};
 
   std::vector<DecodeChoice> choices;
   std::vector<vram::Option> opts;
   auto add_cfg = [&](bool resident, int b_lim, int ff_lim, bool blend_per_batch) {
     const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, blend_per_batch);
-    const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, precision, need_f32);
+    const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, num_layers, resident, precision, need_f32);
     opts.push_back({.workspace_bytes = bytes, .extra_ms = double(opts.size())});
     choices.push_back({p, resident, bytes});
   };
@@ -799,6 +979,17 @@ void emit_decode_frames(nn::Ctx& c, DecodeChunkState& st, const __half* dev_fram
 
 }
 
+bool try_load_latent_stats_from_metadata(const Safetensors& checkpoint, float* mean, float* stdv) {
+  if (!mean || !stdv) return false;
+  const VaeMetadata meta = read_vae_metadata(checkpoint);
+  if (!meta.latents_mean || !meta.latents_std || meta.latents_mean->size() != k_latent_channels ||
+      meta.latents_std->size() != k_latent_channels)
+    return false;
+  std::copy(meta.latents_mean->begin(), meta.latents_mean->end(), mean);
+  std::copy(meta.latents_std->begin(), meta.latents_std->end(), stdv);
+  return true;
+}
+
 void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int W, int fc,
                     __half* canvas, __half* left, __half*& strip, __half*& new_strip,
                     int& out_y, int& out_x, __half* tiles_px, int first_tile, int batch_tiles,
@@ -826,7 +1017,8 @@ void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int
 struct Decoder::Impl {
   DecodePrecision precision = DecodePrecision::int8;
   std::size_t vram_budget_bytes = 0;
-  std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0;
+  int num_layers = k_dec_layers_default;
+  std::size_t static_bytes = static_weights_bytes(k_dec_layers_default), slot_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
   std::unique_ptr<Pinned> static_buf;
   LayerTable layers;
@@ -851,7 +1043,7 @@ struct Decoder::Impl {
   }
 
   void upload_decode_inputs(const DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,
-                            gpu::Event& start_ev, std::array<gpu::Event, k_dec_layers>& layer_ready,
+                            gpu::Event& start_ev, std::vector<gpu::Event>& layer_ready,
                             hipStream_t stream) const {
     uploader.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
     CUDA_CHECK(hipMemcpyAsync(pers.dev_mean, latents_mean.data(), k_latent_channels * sizeof(float),
@@ -871,7 +1063,8 @@ struct Decoder::Impl {
     start_ev = gpu::Event::create();
     start_ev.record(stream);
     start_ev.wait_on(copy_stream);
-    for (int l = 0; l < k_dec_layers; ++l) {
+    layer_ready.resize(std::size_t(num_layers));
+    for (int l = 0; l < num_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
       uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
       layer_ready[l].record(copy_stream);
@@ -945,8 +1138,8 @@ struct Decoder::Impl {
       launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
                                ct, h_lat, w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
       __half* tile_out = pers.dev_tiles_px + (p.blend_per_batch ? 0 : std::size_t(tg) * tile_px_elems);
-      run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, pers, static_bytes, slot_bytes, B, p.ff_slice,
-                    p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, tile_out, nullptr);
+      run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, num_layers, pers, static_bytes, slot_bytes, B,
+                    p.ff_slice, p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, tile_out, nullptr);
       if (p.blend_per_batch)
         blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
                        strip, new_strip, out_y, out_x, tile_out, tg, B, c.stream);
@@ -990,17 +1183,29 @@ struct Decoder::Impl {
                                ": unsupported video VAE checkpoint weight dtype (expected I8 for quantized decode)");
     }
 
+    const VaeMetadata meta = read_vae_metadata(st);
+    validate_decoder_config(meta, checkpoint);
+    num_layers = resolve_decoder_layers(st, meta);
+    static_bytes = static_weights_bytes(num_layers);
     slot_bytes = layer_slot_bytes(precision);
     static_buf = Pinned::unpinned(static_bytes);
-    layers = LayerTable::open(slot_bytes, k_dec_layers, spill_dir);
+    layers = LayerTable::open(slot_bytes, num_layers, spill_dir);
 
     std::vector<HostCopy> batch;
     batch.reserve(96);
-    queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
-    queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
+    if (st.has("latents_mean") && st.has("latents_std")) {
+      queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
+      queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
+    } else if (meta.latents_mean && meta.latents_std) {
+      std::memcpy(latents_mean.data(), meta.latents_mean->data(), sizeof(latents_mean));
+      std::memcpy(latents_std.data(), meta.latents_std->data(), sizeof(latents_std));
+    } else {
+      queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
+      queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
+    }
 
     Bump sb = Bump::over(static_buf->data(), static_bytes);
-    const StaticWeights sw = carve_video_static(sb);
+    const StaticWeights sw = carve_video_static(sb, num_layers);
     queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w, batch);
     queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
     std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
@@ -1022,7 +1227,7 @@ struct Decoder::Impl {
     std::unique_ptr<W4WeightConverter> w4_conv;
     if (is_int4) w4_conv = std::make_unique<W4WeightConverter>();
 
-    for (int l = 0; l < k_dec_layers; ++l) {
+    for (int l = 0; l < num_layers; ++l) {
       if (cancelled()) return false;
       const std::string p = "decoder.transformer_blocks." + std::to_string(l);
       queue_or_convert(st, p + ".norm1.weight", {k_dec_dim}, sw.norm1 + std::size_t(l) * k_dec_dim, batch);
@@ -1062,7 +1267,7 @@ struct Decoder::Impl {
         load_lin(".ff.w1", lw.w1);
         load_lin(".ff.w2", lw.w2);
       }
-      if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
+      if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == num_layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
       }
@@ -1115,36 +1320,52 @@ int Decoder::output_frames(int latent_t) {
 }
 
 std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
-  return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers);
+  return static_weights_bytes(k_dec_layers_default) +
+         LayerTable::ram_bytes(layer_slot_bytes(precision), k_dec_layers_default);
+}
+
+std::size_t Decoder::host_bytes(const std::filesystem::path& checkpoint, DecodePrecision precision) {
+  const int num_layers = checkpoint_decoder_layers(checkpoint);
+  return static_weights_bytes(num_layers) + LayerTable::ram_bytes(layer_slot_bytes(precision), num_layers);
 }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(precision), precision,
-                              usable_decode_budget(vram_budget), false)
+  return select_decode_choice(t, h, w, static_weights_bytes(k_dec_layers_default), layer_slot_bytes(precision),
+                              k_dec_layers_default, precision, usable_decode_budget(vram_budget), false)
+      .bytes;
+}
+
+std::size_t Decoder::scratch_bytes(const std::filesystem::path& checkpoint, int t, int h, int w,
+                                   DecodePrecision precision, std::size_t vram_budget) {
+  const int num_layers = checkpoint_decoder_layers(checkpoint);
+  return select_decode_choice(t, h, w, static_weights_bytes(num_layers), layer_slot_bytes(precision), num_layers,
+                              precision, usable_decode_budget(vram_budget), false)
       .bytes;
 }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w) const {
-  return Decoder::scratch_bytes(t, h, w, impl_->precision, impl_->vram_budget_bytes);
+  return select_decode_choice(t, h, w, impl_->static_bytes, impl_->slot_bytes, impl_->num_layers, impl_->precision,
+                              usable_decode_budget(impl_->vram_budget_bytes), false)
+      .bytes;
 }
 
 DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, void* scratch, std::size_t scratch_bytes,
                                hipStream_t stream) const {
   const DecodePlan p = make_decode_plan(t, h, w, true);
   const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
-  const bool resident =
-      limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->precision, false);
+  const bool resident = limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, impl_->num_layers,
+                                                       true, impl_->precision, false);
   impl_->ensure_gpu_ready(resident);
   Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
-  const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
-                                                 uses_flash_attn(impl_->precision));
+  const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, impl_->num_layers,
+                                                 resident, uses_flash_attn(impl_->precision));
 
   impl_->uploader.upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
   if (resident) {
-    for (int l = 0; l < k_dec_layers; ++l)
+    for (int l = 0; l < impl_->num_layers; ++l)
       impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l), stream);
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
@@ -1157,8 +1378,8 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
     ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   DecodeTap tap;
-  run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, pers, impl_->static_bytes, impl_->slot_bytes, 1, 1, 1, t, h,
-                w, false, 0, nullptr, &tap);
+  run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, impl_->num_layers, pers, impl_->static_bytes,
+                impl_->slot_bytes, 1, 1, 1, t, h, w, false, 0, nullptr, &tap);
   impl_->uploader.drain();
   stream_guard.dismiss();
   return tap;
@@ -1169,8 +1390,8 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                                           std::vector<float>* frames_f32) const {
   const bool need_f32 = (frames_f32 != nullptr);
   const std::size_t limit_bytes = std::min(scratch_bytes, usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes));
-  DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
-                                             limit_bytes, need_f32);
+  DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes,
+                                             impl_->num_layers, impl_->precision, limit_bytes, need_f32);
   const DecodePlan& p = choice.plan;
   const bool resident = choice.resident;
   const std::size_t chunk_u8_bytes = std::size_t(p.still ? 1 : k_chunk_dec) * p.H * p.W * k_rgb_channels;
@@ -1178,11 +1399,11 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
-  const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
-                                                 uses_flash_attn(impl_->precision));
+  const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, impl_->num_layers,
+                                                 resident, uses_flash_attn(impl_->precision));
 
   gpu::Event start_ev;
-  std::array<gpu::Event, k_dec_layers> layer_ready;
+  std::vector<gpu::Event> layer_ready;
   gpu::Stream copy_stream;
   std::vector<std::uint8_t> out_u8;
   gpu::StreamSyncGuard stream_guard{stream};

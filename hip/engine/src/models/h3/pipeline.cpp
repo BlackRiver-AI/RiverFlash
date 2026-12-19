@@ -684,6 +684,7 @@ class H3Pipeline final : public engine::Pipeline {
 
     RenderState s;
     s.eff = in, s.relay.cancel = cancel_flag_, s.eff_pack = options_.pack, s.eff_attn = effective_attention(options_);
+    s.eff_pack.comfy_seed_noise = s.eff_attn.profile == plan::AttentionProfile::v8;
     if (s.eff.frames == 0 && !model_.weights.has_audio) s.eff.frames = 1;
     if (!model_.weights.has_audio && s.eff.frames > 1)
       throw std::runtime_error("inputs: image-only checkpoint only supports single-frame rendering (--frames 1)");

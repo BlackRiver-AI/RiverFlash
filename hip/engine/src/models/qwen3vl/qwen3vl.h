@@ -27,6 +27,10 @@ namespace tela::nn {
 struct Ctx;
 }
 
+namespace tela::qwen35 {
+class Encoder;
+}
+
 namespace tela::text_encoder {
 
 class Tokenizer;
@@ -345,6 +349,9 @@ const Config& config(const Encoder& encoder) noexcept;
 const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
+bool is_qwen35(const Encoder& encoder) noexcept;
+qwen35::Encoder* qwen35_encoder(Encoder& encoder) noexcept;
+qwen35::Encoder* qwen35_encoder(const Encoder& encoder) noexcept;
 void set_vram_cache(Encoder& encoder, bool enable);
 void release_vram(Encoder& encoder) noexcept;
 void release_scratch(Encoder& encoder);

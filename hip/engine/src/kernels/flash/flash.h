@@ -23,6 +23,7 @@ enum class Norm : std::uint8_t {
 enum class Dtype : std::uint8_t {
   bf16,
   fp16,
+  fp32,
 };
 
 struct Args {
@@ -64,6 +65,10 @@ struct Args {
   }
   Args& as_fp16() noexcept {
     dtype = Dtype::fp16;
+    return *this;
+  }
+  Args& as_fp32() noexcept {
+    dtype = Dtype::fp32;
     return *this;
   }
   Args& qk_norm(const __hip_bfloat16* qw, const __hip_bfloat16* kw, float e) noexcept {

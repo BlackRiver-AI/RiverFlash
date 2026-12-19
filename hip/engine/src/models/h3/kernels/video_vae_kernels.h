@@ -11,7 +11,10 @@
 
 namespace tela::vae {
 
-inline constexpr int k_dec_layers = 36, k_dec_heads = 32, k_dec_head_dim = 64;
+// Decoder depth is read from the checkpoint (metadata / weight keys); 36 is the
+// legacy official VAE depth used when a checkpoint carries no depth information.
+inline constexpr int k_dec_layers_default = 36;
+inline constexpr int k_dec_heads = 32, k_dec_head_dim = 64;
 inline constexpr int k_dec_dim = k_dec_heads * k_dec_head_dim;
 inline constexpr int k_dec_qkv_dim = k_dec_dim * 3;
 inline constexpr int k_dec_ff_dim = k_dec_dim * 4;

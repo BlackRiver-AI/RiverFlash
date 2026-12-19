@@ -21,6 +21,25 @@ Open <http://127.0.0.1:8790>. The server refuses non-loopback bind addresses and
 - `RIVERFIELD_CONSOLE_AUTH` — optional Authorization value if the local Riverfield endpoint is
   protected by a local token
 
+## Live updates
+
+The browser client subscribes to `GET /api/events` (an alias `GET /events` is also accepted), a
+loopback-only Server-Sent Events stream implemented with the Python standard library. It sends an
+initial `snapshot` event covering `overview` (hardware metrics), the filtered `jobs` list/queue, and
+the selected job's `detail` (including logs and progress), followed by only changed `overview`,
+`jobs`, and `detail` events. Comment keepalives (`: keepalive`) keep idle streams alive, and
+disconnects are detected and cleaned up promptly. Optional query parameters mirror the existing
+job list filters (`status`, `engine`, `q`, `limit`) plus `job=<validated job id>` for the selected
+job detail. If EventSource is unavailable or the stream drops, the client falls back to incremental
+polling and reconnects automatically.
+
+The client updates keyed DOM regions in place (hardware metric cards, job cards, live progress,
+log rows and tab panels) without replacing stable containers. Mounted `<video>`/`<audio>` elements
+reuse their element and `src` across live updates, tabs, and job selection, preserving playback
+position, play/pause state, volume, and mute state. Scroll positions and focus are preserved across
+updates. The existing JSON API (`/api/health`, `/api/overview`, `/api/jobs`, `/api/jobs/:id`,
+`POST /api/jobs/:id/cancel`) and media routes remain unchanged.
+
 ## What it shows
 
 - Live job stage, progress, queue position, elapsed time, and ETA. Native RiverFlash engine
