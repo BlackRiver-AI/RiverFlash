@@ -411,6 +411,79 @@ class ConsoleTests(unittest.TestCase):
         self.assertIsNone(plain["riverflash_production"])
         self.assertIsNone(plain["segment_count"])
 
+    def test_normalize_job_survives_incomplete_compilation_child_and_legacy_records(self):
+        # A canceled/aborted compile stores a failure record WITHOUT timing: the whole job list
+        # must not 500 (this crashed the console on the first real production).
+        canceled = compiled_entry()
+        canceled["id"] = "20261219-024248195-4f79"
+        canceled["status"] = "canceled"
+        canceled["compilation"] = {
+            "schema": "riverfield-prompt-compilation-v1", "status": "failed",
+            "error": "This operation was aborted", "brief": "a brief",
+            "compiler_implementation": "riverfield-superprompt-compiler", "compiler_version": "1.0.0",
+            "compiler_model": "qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors", "mode": "t2va",
+        }
+        canceled["receipt"] = {}
+        canceled["duration_contract"] = None
+        normalized = console.normalize_job(canceled)
+        self.assertTrue(normalized["compilation_available"])
+        self.assertIsNone(normalized["superprompt_compile_ms"])
+        self.assertEqual(normalized["compiler_model"],
+                         "qwen3.8_27b_uncensored_heretic_w4a8_convrot_v2.safetensors")
+        self.assertIsNone(normalized["duration_status"])
+        stages = console.stage_timings(canceled, console.classify_job(canceled))
+        self.assertEqual(stages["stages"], [])
+
+        # A running compilation without any timing yet must also normalize safely.
+        running = compiled_entry()
+        running["id"] = "20261219-024330795-1616"
+        running["status"] = "running"
+        running["compilation"] = {"schema": "riverfield-prompt-compilation-v1", "status": "running",
+                                   "brief": "a brief", "model": None, "compiler": None}
+        running["receipt"] = None
+        running["outputs"] = []
+        running["duration_contract"] = None
+        running["progress"] = {"value": 0.2, "step": 0, "steps": 1, "node": "Compiling H3 production brief (SuperPrompt)"}
+        normalized = console.normalize_job(running)
+        self.assertIsNone(normalized["superprompt_compile_ms"])
+        self.assertIsNone(normalized["compiler_model"])
+
+        # A child segment job: native receipt + segment lineage + segment render meta.
+        child = compiled_entry()
+        child["id"] = "20261219-113612357-8966"
+        child["values"] = {"backend": "riverflash", "prompt": "segment prompt", "duration": 15,
+                           "superprompt": False, "segment_count": 4}
+        child["render"] = {"riverFlashSegment": {"index": 1, "of": 4, "parent": production_entry()["id"]}}
+        child["receipt"] = {"schema": "riverfield-generation-receipt-v1", "engine": "riverflash",
+                            "backend": "riverflash-native", "profile": "h3-fl2va-dwd2step-v8",
+                            "engine_revision": "c827ff97", "inputs": {"prompt_sha256": "b" * 64},
+                            "parameters": {"frames": 362, "seed": 42},
+                            "timings": {"profile": "h3-fl2va-dwd2step-v8", "engine_kind": "h3-dwd",
+                                        "stage_labels": {}}}
+        normalized = console.normalize_job(child)
+        self.assertEqual(normalized["status"], "succeeded")
+        self.assertFalse(normalized["superprompt_enabled"])
+        self.assertIsNone(normalized["riverflash_production"])
+        self.assertEqual(normalized["segment_count"], 4)
+        stages = console.stage_timings(child, console.classify_job(child))
+        self.assertEqual(stages["stages"], [])  # a child receipt without perf rows yields none
+        child_receipt = dict(child["receipt"])
+        child_receipt["timings"] = dict(child["receipt"]["timings"])
+        child_receipt["timings"]["superprompt_compile_ms"] = 1234.5
+        child_receipt["timings"]["wall_ms"] = 900000
+        child["receipt"] = child_receipt
+        stages = console.stage_timings(child, console.classify_job(child))
+        self.assertEqual([row["key"] for row in stages["stages"]], ["superprompt_compile_ms", "wall_ms"])
+
+        # A legacy entry (no render, no compilation, no receipt) still normalizes.
+        legacy = {"id": "20261218-120000000-abcd", "app": "h3-ref2va-riverflash", "status": "succeeded",
+                  "created": "2026-12-18T12:00:00.000Z", "started": None, "finished": None,
+                  "values": {}, "inputs": [], "outputs": [], "error": None}
+        normalized = console.normalize_job(legacy)
+        self.assertFalse(normalized["superprompt_enabled"])
+        self.assertIsNone(normalized["riverflash_production"])
+        self.assertIsNone(normalized["superprompt_compile_ms"])
+
     def test_loopback_only_binding(self):
         self.assertEqual(console.loopback_host("localhost"), "127.0.0.1")
         self.assertEqual(console.loopback_host("127.0.0.1"), "127.0.0.1")

@@ -303,11 +303,17 @@ def normalize_job(entry: dict) -> dict:
     render = entry.get("render") if isinstance(entry.get("render"), dict) else {}
     plan = render.get("riverFlashProduction") if isinstance(render.get("riverFlashProduction"), dict) else None
     superprompt_enabled = values.get("superprompt") is True or values.get("superprompt") == "true"
+    # A compilation record may be incomplete (a canceled/aborted compile stores a failure
+    # record without timing; legacy records predate these fields). Never let a missing or
+    # null sub-record break the whole job list.
     compile_ms = None
+    compiler_model_ref = None
     if compilation:
-        timing = compilation.get("timing") if isinstance(compilation.get("timing"), dict) else None
-        if isinstance(timing.get("compile_ms"), (int, float)):
+        timing = compilation.get("timing")
+        if isinstance(timing, dict) and isinstance(timing.get("compile_ms"), (int, float)):
             compile_ms = timing["compile_ms"]
+        model = compilation.get("model")
+        compiler_model_ref = compilation.get("compiler_model") or (model.get("id") if isinstance(model, dict) else None)
     riverflash_production = None
     if plan:
         plan_segments = plan.get("segments") if isinstance(plan.get("segments"), list) else []
@@ -366,7 +372,7 @@ def normalize_job(entry: dict) -> dict:
         "outputs": media_outputs,
         "error": entry.get("error"),
         "compilation_available": bool(compilation),
-        "compiler_model": (compilation.get("compiler_model") or compilation.get("model", {}).get("id")) if compilation else None,
+        "compiler_model": compiler_model_ref,
         "duration_status": contract.get("status") if contract else None,
         "duration_contract": contract,
         "receipt_profile": receipt.get("profile") or classification["profile"],
